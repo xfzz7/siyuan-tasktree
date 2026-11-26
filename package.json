@@ -1,0 +1,27 @@
+{
+  "name": "siyuan-tasktree",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "vite build && node scripts/package.mjs",
+    "check": "vue-tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@vue-flow/core": "1.48.2",
+    "elkjs": "0.12.1",
+    "vue": "3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "5.2.1",
+    "siyuan": "1.2.9",
+    "typescript": "5.8.3",
+    "vite": "6.4.3",
+    "vue-tsc": "2.2.12"
+  }
+}

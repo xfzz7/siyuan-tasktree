@@ -1,0 +1,14 @@
+node_modules/
+dist/
+package.zip
+.DS_Store
+.env
+.env.*
+!.env.example
+.npmrc
+*.log
+*.sy
+/.siyuan/
+/data/
+/workspace/
+/outputs/
