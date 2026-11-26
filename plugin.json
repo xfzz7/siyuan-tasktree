@@ -1,6 +1,7 @@
 {
   "name": "siyuan-tasktree",
   "author": "xfzz",
+  "url": "https://github.com/xfzz7/siyuan-tasktree",
   "version": "1.0.0",
   "minAppVersion": "3.8.11",
   "backends": ["all"],

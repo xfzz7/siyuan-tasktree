@@ -19,7 +19,7 @@
 
 需要 **思源笔记 3.8.11 或更新版本**。支持桌面端、移动端及对应浏览器端。
 
-1. 从本项目的 GitHub Releases 下载 `package.zip`。
+1. 从 [GitHub Releases](https://github.com/xfzz7/siyuan-tasktree/releases/latest) 下载 `package.zip`。
 2. 在思源工作空间的 `data/plugins/` 下创建 `siyuan-tasktree`，把安装包解压进去。确认清单路径为 `data/plugins/siyuan-tasktree/plugin.json`。
 3. 重启思源，在 **设置 → 集市 → 已下载 → 插件** 启用 TaskTree。点击顶栏的 TaskTree 图标打开工作台。
 
