@@ -25,6 +25,9 @@ const deletingTree = ref<{ id: string; name: string }>()
 const dependencyTarget = ref('')
 const dependencyKind = ref<DependencyKind>('soft')
 const notice = ref('')
+const dismissedError = ref(false)
+watch(() => state.error, () => { dismissedError.value = false })
+const visibleError = computed(() => dismissedError.value ? '' : state.error)
 const busy = ref(false)
 const canvas = ref<InstanceType<typeof TaskCanvas>>()
 const dialog = ref<HTMLDialogElement>()
@@ -362,9 +365,9 @@ function confirmRemoval() {
           </div>
         </div>
       </details>
-      <div v-if="state.error || notice || tree?.hiddenEdgeCount" class="tt-notices">
-        <p v-if="state.error || notice" role="alert" class="tt-alert">{{ notice || state.error }}
-          <button v-if="notice" class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice = ''">×</button>
+      <div v-if="visibleError || notice || tree?.hiddenEdgeCount" class="tt-notices">
+        <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
+          <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
         <p v-if="tree?.hiddenEdgeCount" class="tt-alert" role="status">
           {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
