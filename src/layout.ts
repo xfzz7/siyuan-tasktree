@@ -6,14 +6,22 @@ type Point = { x: number; y: number }
 type LayoutInput = {
   nodes: { docId: string }[]
   edges: { source: string; target: string }[]
+  composition?: { source: string; target: string }[]
 }
+
+export const compositionEdgeId = (edge: { source: string; target: string }) =>
+  `composition:${edge.source}:${edge.target}`
 
 const verticalGap = 34
 const horizontalGap = 76
 let engine: InstanceType<typeof ELK> | undefined
 
 export async function layoutGraph(tree: LayoutInput) {
-  const connected = new Set(tree.edges.flatMap(edge => [edge.source, edge.target]))
+  const links = [
+    ...tree.edges.map(edge => ({ ...edge, id: `${edge.source}:${edge.target}` })),
+    ...(tree.composition ?? []).map(edge => ({ ...edge, id: compositionEdgeId(edge) })),
+  ]
+  const connected = new Set(links.flatMap(edge => [edge.source, edge.target]))
   const positions = new Map<string, Point>()
   const routes: Record<string, Point[]> = {}
   let width = 0
@@ -51,8 +59,8 @@ export async function layoutGraph(tree: LayoutInput) {
             layoutOptions: { 'elk.port.side': 'EAST' } },
         ],
       })),
-      edges: tree.edges.map(edge => ({
-        id: edge.source + ':' + edge.target,
+      edges: links.map(edge => ({
+        id: edge.id,
         sources: [edge.source + '/out'],
         targets: [edge.target + '/in'],
       })),

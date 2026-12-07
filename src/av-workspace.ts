@@ -328,6 +328,7 @@ export function avWorkspace(plugin: string) {
   const location = pluginStorage(plugin, 'av-location.json')
   const recoveryFile = pluginStorage(plugin, 'av-recovery.json')
   const backupFile = pluginStorage(plugin, 'av-backup.json')
+  const compositionBackupFile = pluginStorage(plugin, 'av-before-composition.json')
   let schema: Schema
   let current: ReturnType<typeof readWorkspace>
   let recovery: Recovery | undefined
@@ -485,7 +486,8 @@ export function avWorkspace(plugin: string) {
       recovery = (savedRecovery as Recovery | null) ?? undefined
       const restored = recovery && await restoreMissingRows(schema, data, recovery)
       current = readWorkspace(schema, restored ? await snapshot(schema) : data, layouts)
-      // Only keep a remembered automatic child when its document is truly unavailable.
+      // Keep remembered hierarchy for any member when its document is truly unavailable,
+      // including explicit members, so their parent progress remains stable.
       // A document that still exists elsewhere was moved, and must not leave a ghost.
       const candidates = (recovery?.tasks ?? []).filter(task => task.ancestors?.length && task.effectiveItems?.length &&
         current.tasks.has(task.docID) && !current.tasks.get(task.docID)!.cells.get(current.taskPrimary)?.block?.id)
@@ -494,7 +496,7 @@ export function avWorkspace(plugin: string) {
         if (available.has(task.docID)) continue
         for (const tree of current.workspace.trees) {
           const row = current.treeRows.get(tree.id)
-          if (!row || !task.effectiveItems!.includes(row.id) || task.treeItems.includes(row.id)) continue
+          if (!row || !task.effectiveItems!.includes(row.id)) continue
           ;(tree.missingDocuments ??= []).push({ id: task.docID, title: task.title, path: '', status: task.status, ancestors: task.ancestors })
         }
       }
@@ -511,6 +513,12 @@ export function avWorkspace(plugin: string) {
           nextSchema = { ...schema, excluded }
           operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
         }
+      }
+      // The rolling backup is updated after sync. Preserve the last pre-upgrade
+      // database snapshot before deleting generated hierarchy rows, once only.
+      if ([...current.edges.values(), ...current.orphanEdges].some(row => option(row, schema.edges.origin) === sourceOptions.generated.name) &&
+          !await compositionBackupFile.load()) {
+        await compositionBackupFile.save({ version: 1, schema, databases: await snapshot(schema), layouts, recovery } satisfies FullBackup)
       }
       await transaction(operations)
       schema = nextSchema

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { edgeId, layoutKey, withSubtasks } from '../src/graph.ts'
 import type { Dependency, Point, TaskTree } from '../src/graph.ts'
-import { layoutGraph, taskNodeSize } from '../src/layout.ts'
+import { compositionEdgeId, layoutGraph, taskNodeSize } from '../src/layout.ts'
 
 const node = (docId: string) => ({ docId, title: docId, x: 40, y: 40 })
 const soft = (source: string, target: string): Dependency => ({ source, target, kind: 'soft' })
@@ -62,6 +62,16 @@ test('layout handles single-node trees and packs isolated cards deterministicall
   assert.equal(positions.get('a')!.y, positions.get('c')!.y)
   assert.ok(positions.get('d')!.y > positions.get('a')!.y)
   assert.ok(positions.get('b')!.x > positions.get('a')!.x)
+})
+
+test('routes composition independently when it shares endpoints with a dependency', async () => {
+  const relation = { source: 'a', target: 'b' }
+  const { positions, routes } = await layoutGraph({
+    nodes: ['a', 'b'].map(node), edges: [soft('a', 'b')], composition: [relation],
+  })
+  assert.equal(positions.size, 2)
+  assert.ok(Object.hasOwn(routes, edgeId(relation)))
+  assert.ok(Object.hasOwn(routes, compositionEdgeId(relation)))
 })
 
 test('stored routes apply only to the positions and edges that produced them', () => {

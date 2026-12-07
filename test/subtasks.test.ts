@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addDependency, childProgress, dependenciesFor, parseWorkspace, replaceMember, saveNodePosition, withSubtasks } from '../src/graph.ts'
+import { addDependency, childProgress, dependenciesFor, parseWorkspace, removeDependency, replaceMember, saveNodePosition, withSubtasks } from '../src/graph.ts'
 import type { TaskDocument, TaskTree } from '../src/graph.ts'
 
 const doc = (id: string, ...ancestors: string[]): TaskDocument => ({
@@ -65,6 +65,39 @@ test('manual dependencies coexist with composition in either direction', () => {
   assert.equal(dependenciesFor(graph, 'child', { parent }).hard.length, 1)
   saved.edges = [{ source: 'child', target: 'parent', kind: 'hard' }]
   assert.equal(dependenciesFor(withSubtasks(saved, [parent, child]), 'parent', { child }).hard.length, 1)
+})
+
+test('legacy hierarchy overrides retain precedence over matching manual edges', () => {
+  const saved = tree()
+  saved.edges = [{ source: 'child', target: 'parent', kind: 'soft' }]
+  saved.childKinds = { 'parent:child': 'hard' }
+  const graph = withSubtasks(saved, [parent, child])
+  assert.deepEqual(graph.edges, [{ source: 'child', target: 'parent', kind: 'hard', hierarchy: true }])
+  assert.equal(dependenciesFor(graph, 'parent', { child }).hard.length, 1)
+  saved.edges[0].kind = 'hard'
+  saved.childKinds['parent:child'] = 'soft'
+  const soft = withSubtasks(saved, [parent, child])
+  assert.equal(dependenciesFor(soft, 'parent', { child }).hard.length, 0)
+  assert.equal(dependenciesFor(soft, 'parent', { child }).soft.length, 1)
+})
+
+test('removing a projected dependency removes its matching manual edge and legacy override', () => {
+  const saved = tree()
+  saved.nodes.push({ docId: 'child', title: 'child', x: 0, y: 108 })
+  saved.edges = [{ source: 'child', target: 'parent', kind: 'soft' }]
+  saved.childKinds = { 'parent:child': 'hard' }
+  removeDependency(saved, 'child:parent')
+  assert.deepEqual(withSubtasks(saved, [parent, child]).edges, [])
+  assert.deepEqual(saved.childKinds, {})
+  assert.deepEqual(saved.edges, [])
+
+  // A moved child can expose the manual record while the old override is
+  // dormant. Removing that edge must not resurrect it if the child moves back.
+  saved.edges = [{ source: 'child', target: 'parent', kind: 'soft' }]
+  saved.childKinds = { 'parent:child': 'hard' }
+  assert.equal(withSubtasks(saved, [parent, doc('child', 'notebook')]).edges[0].kind, 'soft')
+  removeDependency(saved, 'child:parent')
+  assert.deepEqual(withSubtasks(saved, [parent, child]).edges, [])
 })
 
 test('accepts a saved manual edge whose endpoint is an automatic SiYuan document', () => {

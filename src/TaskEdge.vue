@@ -4,12 +4,20 @@ import { BaseEdge, getSmoothStepPath } from '@vue-flow/core'
 import type { EdgeProps } from '@vue-flow/core'
 import type { Point } from './graph'
 
-const props = defineProps<EdgeProps<{ bends?: Point[] }>>()
+const props = defineProps<EdgeProps<{ bends?: Point[]; offset?: number }>>()
 
 const path = computed(() => {
-  if (!props.data?.bends) return getSmoothStepPath(props)[0]
+  const offset = props.data?.offset ?? 0
+  if (!props.data?.bends) {
+    const shifted = getSmoothStepPath({ ...props, sourceY: props.sourceY + offset, targetY: props.targetY + offset })[0]
+    if (!offset) return shifted
+    return `M${props.sourceX},${props.sourceY} L${props.sourceX},${props.sourceY + offset} ${shifted} L${props.targetX},${props.targetY}`
+  }
   const points = [
-    { x: props.sourceX, y: props.sourceY }, ...props.data.bends,
+    { x: props.sourceX, y: props.sourceY },
+    ...(offset ? [{ x: props.sourceX, y: props.sourceY + offset }] : []),
+    ...props.data.bends.map(point => ({ x: point.x, y: point.y + offset })),
+    ...(offset ? [{ x: props.targetX, y: props.targetY + offset }] : []),
     { x: props.targetX, y: props.targetY },
   ]
   return points.map(({ x, y }, index) => (index === 0 ? 'M' : 'L') + x + ',' + y).join(' ')

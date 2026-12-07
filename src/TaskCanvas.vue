@@ -5,7 +5,7 @@ import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStor
 import { childProgress, dependenciesFor, edgeId } from './graph'
 import type { Point, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
-import { taskNodeSize } from './layout'
+import { compositionEdgeId, taskNodeSize } from './layout'
 
 const props = defineProps<{
   tree: TaskTree
@@ -74,7 +74,9 @@ watch([incomingNodes, dragging], ([next, active]) => {
 }, { immediate: true })
 
 const edges = computed<Edge[]>(() => [...(props.tree.composition ?? []).map(edge => ({
-  id: 'composition:' + edgeId(edge), source: edge.source, target: edge.target, type: 'task',
+  id: compositionEdgeId(edge), source: edge.source, target: edge.target, type: 'task',
+  data: { bends: dragging.value ? undefined : props.tree.layout?.routes[compositionEdgeId(edge)],
+    offset: props.tree.edges.some(dependency => edgeId(dependency) === edgeId(edge)) ? 8 : 0 },
   selectable: false, style: { stroke: 'var(--tt-muted)', strokeWidth: 1.5, strokeDasharray: '2 5', opacity: 0.65 },
 })), ...props.tree.edges.map(edge => {
   const id = edgeId(edge)

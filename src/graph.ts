@@ -107,7 +107,6 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
   }
 
   const edges: Dependency[] = []
-  const manual = new Map(tree.edges.map(edge => [edgeId(edge), edge]))
   const composition: { source: string; target: string }[] = []
   for (const doc of descendants) {
     const parent = members.get(doc.ancestors!.at(-1)!)
@@ -125,16 +124,19 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
     composition.push({ source: doc.id, target: parent.docId })
     // An explicit legacy override is user-authored, unlike a generated edge.
     const kind = tree.childKinds?.[parent.docId + ':' + doc.id]
-    if (kind && !manual.has(doc.id + ':' + parent.docId)) {
+    if (kind) {
       edges.push({ source: doc.id, target: parent.docId, kind, hierarchy: true })
     }
   }
 
   const successors = adjacency(edges)
+  const projectedEdges = new Set(edges.map(edgeId))
   let hiddenEdgeCount = 0
   for (const edge of tree.edges) {
     const { source, target } = edge
-    if (!members.has(source) || !members.has(target)) continue
+    // Legacy overrides took precedence over matching manual edges. Keep both
+    // stored records, but project only the override while the hierarchy exists.
+    if (projectedEdges.has(edgeId(edge)) || !members.has(source) || !members.has(target)) continue
     if (reaches(successors, target, source)) {
       hiddenEdgeCount++
       continue
@@ -147,6 +149,14 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
   const projected = { ...tree, nodes: [...members.values()], edges, composition, hiddenEdgeCount }
   if (projected.layout?.key !== layoutKey(projected)) delete projected.layout
   return projected
+}
+
+// A visible dependency can represent both an old hierarchy override and a
+// matching manual edge. Removing it must remove both underlying records.
+export function removeDependency(tree: TaskTree, id: string) {
+  tree.edges = tree.edges.filter(edge => edgeId(edge) !== id)
+  const [source, target] = id.split(':')
+  if (tree.childKinds && source && target) delete tree.childKinds[target + ':' + source]
 }
 
 export function saveNodePosition(tree: TaskTree, id: string, point: Point) {
@@ -191,7 +201,7 @@ export function replaceMember(tree: TaskTree, graph: TaskTree, previousId: strin
 
 export function layoutKey(tree: TaskTree) {
   const positions = tree.nodes.map(({ docId, x, y }) => [docId, x, y])
-  return JSON.stringify([positions, tree.edges.map(edgeId), (tree.composition ?? []).map(edgeId)])
+  return JSON.stringify(['composition-routes-v2', positions, tree.edges.map(edgeId), (tree.composition ?? []).map(edgeId)])
 }
 
 function isDictionary(value: unknown, valid: (entry: unknown) => boolean) {

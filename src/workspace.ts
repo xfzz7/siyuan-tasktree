@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { addDependency, dependenciesFor, edgeId, layoutKey, removeMember, replaceMember, saveNodePosition, withSubtasks } from './graph'
+import { addDependency, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks } from './graph'
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { layoutGraph } from './layout'
@@ -99,9 +99,8 @@ export function createWorkspace(storage: Persistence) {
 
   function deleteEdge(id: string, dependencyId: string) {
     return editGraph(id, (tree, graph) => {
-      const edge = graph.edges.find(edge => edgeId(edge) === dependencyId)
-      if (edge?.hierarchy && tree.childKinds) delete tree.childKinds[edge.target + ':' + edge.source]
-      tree.edges = tree.edges.filter(edge => edgeId(edge) !== dependencyId)
+      if (!graph.edges.some(edge => edgeId(edge) === dependencyId)) throw new Error('这条依赖已不存在。')
+      removeDependency(tree, dependencyId)
     })
   }
 
@@ -124,8 +123,7 @@ export function createWorkspace(storage: Persistence) {
 
   function arrange(id: string) {
     return editGraph(id, async (tree, graph) => {
-      const layoutEdges = [...graph.edges, ...(graph.composition ?? []).filter(c => !graph.edges.some(e => edgeId(e) === edgeId(c)))]
-      const { positions, routes } = await layoutGraph({ ...graph, edges: layoutEdges })
+      const { positions, routes } = await layoutGraph(graph)
       for (const [docId, point] of positions) saveNodePosition(tree, docId, point)
       const arranged = { ...graph, nodes: graph.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
       tree.layout = { key: layoutKey(arranged), routes }
