@@ -362,9 +362,14 @@ function confirmRemoval() {
           </div>
         </div>
       </details>
-      <p v-if="state.error || notice" role="alert" class="tt-alert">{{ notice || state.error }}
-        <button v-if="notice" class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice = ''">×</button>
-      </p>
+      <div v-if="state.error || notice || tree?.hiddenEdgeCount" class="tt-notices">
+        <p v-if="state.error || notice" role="alert" class="tt-alert">{{ notice || state.error }}
+          <button v-if="notice" class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice = ''">×</button>
+        </p>
+        <p v-if="tree?.hiddenEdgeCount" class="tt-alert" role="status">
+          {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
+        </p>
+      </div>
       <div v-if="!tree" class="tt-empty">
         <span aria-hidden="true" class="tt-empty-icon">◇</span>
         <h1>{{ state.ready ? '创建第一张任务树' : '任务树' }}</h1>
@@ -374,9 +379,6 @@ function confirmRemoval() {
         <button v-else-if="state.error" class="tt-btn" @click="model.refresh()">重新加载</button>
       </div>
       <template v-else>
-        <p v-if="tree.hiddenEdgeCount" class="tt-alert" role="status">
-          {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
-        </p>
         <div class="tt-body">
           <div class="tt-graph">
             <div class="tt-canvas-actions">

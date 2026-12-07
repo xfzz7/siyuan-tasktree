@@ -281,9 +281,7 @@
 .tt-danger { color: var(--tt-danger); }
 .tt-remove { margin-top: 15px; }
 .tt-workbench .tt-alert {
-  position: relative;
-  margin: 0 14px 8px;
-  flex: none;
+  margin: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -293,6 +291,10 @@
   background: var(--tt-alert-fill);
   overflow-wrap: anywhere;
 }
+.tt-notices { position: absolute; z-index: 4; right: 14px; bottom: 58px; left: 14px;
+  display: grid; gap: 6px; justify-items: end; pointer-events: none; }
+.tt-notices .tt-alert { width: min(100%, 430px); box-sizing: border-box; border-radius: 8px;
+  box-shadow: 0 4px 18px #0003; pointer-events: auto; }
 .tt-dialog {
   width: min(480px, calc(100vw - 26px));
   max-height: min(620px, calc(100vh - 28px));
@@ -336,7 +338,7 @@
   .tt-node { transition: none; }
 }
 
-.tt-tree-menu { position: relative; z-index: 5; flex: none; margin: 14px 14px 8px; width: min(260px, calc(100% - 28px)); }
+.tt-tree-menu { position: absolute; z-index: 5; top: 14px; left: 14px; width: min(260px, calc(100% - 190px)); max-height: calc(100% - 100px); overflow-y: auto; }
 .tt-tree-trigger { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 11px; border: 1px solid var(--tt-rule); border-radius: 10px; background: var(--tt-panel); box-shadow: 0 3px 14px var(--tt-shadow); cursor: pointer; list-style: none; }
 .tt-tree-trigger::-webkit-details-marker { display: none; }
 .tt-tree-trigger:focus-visible { outline: 2px solid var(--tt-accent); outline-offset: 2px; }
@@ -354,7 +356,7 @@
 .tt-menu-action.tt-danger { color: var(--tt-danger); }
 .tt-canvas-actions { top: 14px; right: 14px; }
 @container (max-width: 515px) {
-  .tt-tree-menu { width: min(225px, calc(100% - 20px)); margin: 10px 10px 8px; }
+  .tt-tree-menu { width: min(225px, calc(100% - 154px)); top: 10px; left: 10px; }
   .tt-canvas-actions { top: 10px; right: 10px; gap: 4px; }
   .tt-canvas-actions .tt-btn { padding-inline: 7px; font-size: 12px; }
   .tt-trigger-mark { display: none; }
