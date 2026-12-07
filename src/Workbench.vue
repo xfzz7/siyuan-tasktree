@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
-import { dependenciesFor, edgeId } from './graph'
+import { childProgress, dependenciesFor, edgeId } from './graph'
 import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport } from './graph'
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
 import { nodeID } from './av'
@@ -47,6 +47,7 @@ const edge = computed(() => tree.value?.edges.find(item => edgeId(item) === sele
 const pending = computed(() => tree.value && member.value
   ? dependenciesFor(tree.value, member.value.docId, state.documents)
   : { hard: [], soft: [] })
+const progress = computed(() => tree.value && selected.value ? childProgress(tree.value, selected.value, state.documents) : { done: 0, total: 0 })
 const incoming = computed(() => tree.value?.edges.filter(item => item.target === selected.value) ?? [])
 const outgoing = computed(() => tree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
@@ -374,7 +375,7 @@ function confirmRemoval() {
       </div>
       <template v-else>
         <p v-if="tree.hiddenEdgeCount" class="tt-alert" role="status">
-          {{ tree.hiddenEdgeCount }} 条手动连线与当前文档层级形成循环，暂未显示。
+          {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
         </p>
         <div class="tt-body">
           <div class="tt-graph">
@@ -395,7 +396,7 @@ function confirmRemoval() {
               <h2>添加第一个任务</h2>
               <p>在思源文档树中右键文档，选择「加入任务树」。</p>
             </div>
-            <span v-else class="tt-legend">从节点右侧连接到后续节点左侧 · 双击节点打开文档</span>
+            <span v-else class="tt-legend">点状线表示组成 · 从节点右侧连接到后续节点左侧建立依赖 · 双击打开文档</span>
           </div>
           <aside class="tt-detail" v-if="member || edge" aria-label="任务与依赖详情">
             <button class="tt-btn tt-icon-btn tt-close" aria-label="关闭详情" @click="selectNode('')">×</button>
@@ -405,6 +406,7 @@ function confirmRemoval() {
               <p class="tt-path" v-if="doc">{{ doc.path }}</p>
               <button v-if="doc" class="tt-btn" @click="open(member.docId)">打开思源文档 ↗</button>
               <template v-if="doc">
+                <p v-if="progress.total" class="tt-hint">直接子任务：{{ progress.done }}/{{ progress.total }} 已完成。父任务状态由你独立设置。</p>
                 <h3>任务状态</h3>
                 <div class="tt-states">
                   <button v-for="status in statuses" :key="status" class="tt-btn" :aria-pressed="doc.status === status"
@@ -445,16 +447,16 @@ function confirmRemoval() {
               <button class="tt-btn tt-danger tt-remove" @click="openDialog('remove-node')">从这张树移除</button>
             </template>
             <template v-else-if="edge">
-              <div class="tt-caption">{{ edge.hierarchy ? '父子依赖' : '依赖详情' }}</div>
+              <div class="tt-caption">{{ edge.hierarchy ? '旧版父子依赖覆盖' : '依赖详情' }}</div>
               <h2>{{ titleOf(edge.source) }} → {{ titleOf(edge.target) }}</h2>
               <h3>依赖类型</h3>
               <div class="tt-states">
                 <button v-for="kind in (['soft', 'hard'] as const)" :key="kind" class="tt-btn"
                   :disabled="busy" :aria-pressed="edge.kind === kind" @click="setEdgeKind(kind)">{{ kindLabel(kind) }}</button>
               </div>
-              <p v-if="edge.hierarchy" class="tt-hint">子文档是父任务的前置任务。此连线随思源文档层级自动更新。</p>
+              <p v-if="edge.hierarchy" class="tt-hint">此依赖来自旧版手动设置的父子覆盖，仅在当前父子关系存在时生效。</p>
               <p class="tt-hint">{{ edge.kind === 'hard' ? '前置任务完成后才可推进后续任务。' : '未完成的前置任务只作提醒。' }}</p>
-              <button v-if="!edge.hierarchy" class="tt-btn tt-danger tt-remove" :disabled="busy" @click="deleteEdge">移除依赖</button>
+              <button class="tt-btn tt-danger tt-remove" :disabled="busy" @click="deleteEdge">移除依赖</button>
             </template>
           </aside>
         </div>

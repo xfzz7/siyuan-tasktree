@@ -31,7 +31,7 @@ const dependencyHelp = [
   [strong('硬依赖'), '未完成前，工作台会阻止后续任务开始或完成。'],
   [strong('软依赖'), '未完成时，工作台会提示，后续任务仍可推进。'],
 ]
-const dashboardFooter = '文档层级变动后，刷新 TaskTree 工作台即可更新所属任务树和自动父子依赖。'
+const dashboardFooter = '文档层级变动后，刷新 TaskTree 工作台即可更新所属任务树和父子组成关系。'
 const blockAttrs = '<div class="protyle-attr" contenteditable="false"></div>'
 
 function blockDOM(id: string, parts: CopyPart[], heading = false) {

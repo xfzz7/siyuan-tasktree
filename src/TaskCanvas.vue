@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
-import { dependenciesFor, edgeId } from './graph'
+import { childProgress, dependenciesFor, edgeId } from './graph'
 import type { Point, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
@@ -40,7 +40,7 @@ const focusNeighbors = computed(() => {
   const neighbors = new Set<string>()
   const id = props.selected
   if (!id) return neighbors
-  for (const { source, target } of props.tree.edges) {
+  for (const { source, target } of [...props.tree.edges, ...(props.tree.composition ?? [])]) {
     if (source === id) neighbors.add(target)
     if (target === id) neighbors.add(source)
   }
@@ -65,7 +65,7 @@ const incomingNodes = computed<GraphNode[]>(() => props.tree.nodes.map(node => {
     sourcePosition: Position.Right, targetPosition: Position.Left,
     selected: props.selected === node.docId,
     zIndex: focus === 'active' ? 3 : focus === 'related' ? 1 : 0,
-    data: { title: doc?.title ?? node.title, ...state, focus },
+    data: { title: doc?.title ?? node.title, ...state, label: childProgress(props.tree, node.docId, props.documents).total ? `${state.label} · 子任务 ${childProgress(props.tree, node.docId, props.documents).done}/${childProgress(props.tree, node.docId, props.documents).total}` : state.label, focus },
   }
 }))
 
@@ -73,7 +73,10 @@ watch([incomingNodes, dragging], ([next, active]) => {
   if (!active) nodes.value = next
 }, { immediate: true })
 
-const edges = computed<Edge[]>(() => props.tree.edges.map(edge => {
+const edges = computed<Edge[]>(() => [...(props.tree.composition ?? []).map(edge => ({
+  id: 'composition:' + edgeId(edge), source: edge.source, target: edge.target, type: 'task',
+  selectable: false, style: { stroke: 'var(--tt-muted)', strokeWidth: 1.5, strokeDasharray: '2 5', opacity: 0.65 },
+})), ...props.tree.edges.map(edge => {
   const id = edgeId(edge)
   const satisfied = props.documents[edge.source]?.status === 'done'
   const stroke = satisfied ? 'var(--tt-edge-done)' : edge.kind === 'soft' ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
@@ -88,7 +91,7 @@ const edges = computed<Edge[]>(() => props.tree.edges.map(edge => {
     style: { stroke, strokeWidth: id === props.selectedEdge ? 3.5 : direct ? 2.75 : 2,
       strokeDasharray: satisfied ? undefined : '6 6' },
   }
-}))
+})])
 
 watch(() => props.selected, (id, _previous, onCleanup) => {
   if (!id) return

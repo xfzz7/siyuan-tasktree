@@ -161,9 +161,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
         record({ source, target, kind }, 'override', activeParent.has(source + ':' + target))
       }
     }
-    for (const edge of graph.edges) {
-      if (edge.hierarchy && !tree.childKinds?.[edge.target + ':' + edge.source]) record(edge, 'generated', true)
-    }
+
   }
 
   const knownTreeItems = new Set([...treeRows.values()].map(row => row.id))

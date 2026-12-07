@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { addDependency, dependenciesFor, parseWorkspace, replaceMember, saveNodePosition, withSubtasks } from '../src/graph.ts'
+import { addDependency, childProgress, dependenciesFor, parseWorkspace, replaceMember, saveNodePosition, withSubtasks } from '../src/graph.ts'
 import type { TaskDocument, TaskTree } from '../src/graph.ts'
 
 const doc = (id: string, ...ancestors: string[]): TaskDocument => ({
@@ -22,8 +22,8 @@ test('all descendants join exactly once, through immediate parents, including la
   const two = withSubtasks(saved, [parent, grandchild, child, unrelated, next])
   assert.deepEqual(one.nodes.map(node => node.docId), ['parent', 'child', 'grandchild'])
   assert.deepEqual(two.nodes.map(node => node.docId), ['parent', 'child', 'next', 'grandchild'])
-  assert.deepEqual(two.edges.map(({ source, target, kind }) => [source, target, kind]), [
-    ['child', 'parent', 'soft'], ['next', 'parent', 'soft'], ['grandchild', 'child', 'soft'],
+  assert.deepEqual(two.composition!.map(({ source, target }) => [source, target]), [
+    ['child', 'parent'], ['next', 'parent'], ['grandchild', 'child'],
   ])
   assert.equal(two.nodes.find(node => node.docId === 'child')?.automatic, undefined)
   assert.equal(two.nodes.find(node => node.docId === 'next')?.automatic, true)
@@ -31,7 +31,8 @@ test('all descendants join exactly once, through immediate parents, including la
   assert.deepEqual(saved.edges, [])
   const pending = dependenciesFor(two, 'parent', { child, next })
   assert.equal(pending.hard.length, 0)
-  assert.deepEqual(pending.soft.map(edge => edge.source), ['child', 'next'])
+  assert.deepEqual(pending.soft, [])
+  assert.deepEqual(childProgress(two, 'parent', { child: { ...child, status: 'done' } }), { done: 1, total: 2 })
   assert.deepEqual(dependenciesFor(two, 'next', { parent }), { hard: [], soft: [] })
 })
 
@@ -53,19 +54,17 @@ test('moving a child follows the new hierarchy, preserving explicit membership a
   assert.equal(after.edges.length, 0)
 })
 
-test('matching manual settings are kept and conflicting manual edges can reappear', () => {
+test('manual dependencies coexist with composition in either direction', () => {
   const saved = tree()
   saved.nodes.push({ docId: 'child', title: 'child', x: 0, y: 108 })
   const reverse = { source: 'parent', target: 'child', kind: 'hard' as const }
   saved.edges.push(reverse)
   const graph = withSubtasks(saved, [parent, child])
-  assert.equal(graph.hiddenEdgeCount, 1)
-  assert.throws(() => addDependency(graph, reverse), /循环/)
-  assert.deepEqual(withSubtasks(saved, [parent, doc('child', 'notebook')]).edges, [reverse])
+  assert.deepEqual(graph.edges, [reverse])
+  assert.equal(graph.composition?.length, 1)
+  assert.equal(dependenciesFor(graph, 'child', { parent }).hard.length, 1)
   saved.edges = [{ source: 'child', target: 'parent', kind: 'hard' }]
-  assert.deepEqual(withSubtasks(saved, [parent, child]).edges, [
-    { source: 'child', target: 'parent', kind: 'hard', hierarchy: true },
-  ])
+  assert.equal(dependenciesFor(withSubtasks(saved, [parent, child]), 'parent', { child }).hard.length, 1)
 })
 
 test('accepts a saved manual edge whose endpoint is an automatic SiYuan document', () => {
@@ -85,7 +84,7 @@ test('excluded branches stay hidden while explicit descendants remain and can be
   saved.excluded = []
   const restored = withSubtasks(saved, [parent, child, grandchild, next])
   assert.deepEqual(restored.nodes.map(node => node.docId), ['parent', 'grandchild', 'child', 'next'])
-  assert.ok(restored.edges.some(edge => edge.source === 'grandchild' && edge.target === 'child'))
+  assert.ok(restored.composition!.some(edge => edge.source === 'grandchild' && edge.target === 'child'))
 })
 
 
@@ -127,7 +126,7 @@ test('unavailable automatic children retain hierarchy without replacing live mov
   const graph = withSubtasks(saved, [parent])
   assert.deepEqual(graph.nodes.map(node => node.docId), ['parent', 'child', 'grandchild'])
   assert.equal(graph.nodes.find(node => node.docId === 'child')?.automatic, true)
-  assert.deepEqual(graph.edges.map(edge => [edge.source, edge.target]), [['child', 'parent'], ['grandchild', 'child']])
+  assert.deepEqual(graph.composition!.map(edge => [edge.source, edge.target]), [['child', 'parent'], ['grandchild', 'child']])
   const moved = doc('child', 'notebook', 'unrelated')
   assert.deepEqual(withSubtasks(saved, [parent, moved]).nodes.map(node => node.docId), ['parent'])
   saved.excluded = ['child']

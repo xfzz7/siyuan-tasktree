@@ -29,6 +29,7 @@ export interface TaskTree {
   name: string
   nodes: Member[]
   edges: Dependency[]
+  composition?: { source: string; target: string }[]
   viewport?: Viewport
   childPositions?: Record<string, Point>
   // Keys are parent:child, independent of the dependency arrow.
@@ -107,7 +108,7 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
 
   const edges: Dependency[] = []
   const manual = new Map(tree.edges.map(edge => [edgeId(edge), edge]))
-  const generated = new Set<string>()
+  const composition: { source: string; target: string }[] = []
   for (const doc of descendants) {
     const parent = members.get(doc.ancestors!.at(-1)!)
     if (!parent || (tree.excluded?.includes(doc.id) && !roots.has(doc.id))) continue
@@ -121,18 +122,19 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
       members.set(doc.id, { docId: doc.id, title: doc.title, ...position, automatic: true })
     }
 
-    const edge: Dependency = { source: doc.id, target: parent.docId, kind: 'soft', hierarchy: true }
-    const id = edgeId(edge)
-    edge.kind = tree.childKinds?.[parent.docId + ':' + doc.id] ?? manual.get(id)?.kind ?? 'soft'
-    generated.add(id)
-    edges.push(edge)
+    composition.push({ source: doc.id, target: parent.docId })
+    // An explicit legacy override is user-authored, unlike a generated edge.
+    const kind = tree.childKinds?.[parent.docId + ':' + doc.id]
+    if (kind && !manual.has(doc.id + ':' + parent.docId)) {
+      edges.push({ source: doc.id, target: parent.docId, kind, hierarchy: true })
+    }
   }
 
   const successors = adjacency(edges)
   let hiddenEdgeCount = 0
   for (const edge of tree.edges) {
     const { source, target } = edge
-    if (generated.has(edgeId(edge)) || !members.has(source) || !members.has(target)) continue
+    if (!members.has(source) || !members.has(target)) continue
     if (reaches(successors, target, source)) {
       hiddenEdgeCount++
       continue
@@ -142,7 +144,7 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
     successors.set(source, next)
     edges.push({ ...edge })
   }
-  const projected = { ...tree, nodes: [...members.values()], edges, hiddenEdgeCount }
+  const projected = { ...tree, nodes: [...members.values()], edges, composition, hiddenEdgeCount }
   if (projected.layout?.key !== layoutKey(projected)) delete projected.layout
   return projected
 }
@@ -189,7 +191,7 @@ export function replaceMember(tree: TaskTree, graph: TaskTree, previousId: strin
 
 export function layoutKey(tree: TaskTree) {
   const positions = tree.nodes.map(({ docId, x, y }) => [docId, x, y])
-  return JSON.stringify([positions, tree.edges.map(edgeId)])
+  return JSON.stringify([positions, tree.edges.map(edgeId), (tree.composition ?? []).map(edgeId)])
 }
 
 function isDictionary(value: unknown, valid: (entry: unknown) => boolean) {
@@ -240,4 +242,10 @@ export function parseWorkspace(raw: unknown): Workspace {
     }
   }
   return workspace
+}
+
+// Progress is a per-tree summary of immediate children, independent of the parent's own status.
+export function childProgress(tree: TaskTree, id: string, documents: Record<string, TaskDocument>) {
+  const children = (tree.composition ?? []).filter(edge => edge.target === id)
+  return { total: children.length, done: children.filter(edge => documents[edge.source]?.status === 'done').length }
 }

@@ -99,9 +99,8 @@ export function createWorkspace(storage: Persistence) {
 
   function deleteEdge(id: string, dependencyId: string) {
     return editGraph(id, (tree, graph) => {
-      if (graph.edges.some(edge => edge.hierarchy && edgeId(edge) === dependencyId)) {
-        throw new Error('父子依赖随思源文档层级更新。')
-      }
+      const edge = graph.edges.find(edge => edgeId(edge) === dependencyId)
+      if (edge?.hierarchy && tree.childKinds) delete tree.childKinds[edge.target + ':' + edge.source]
       tree.edges = tree.edges.filter(edge => edgeId(edge) !== dependencyId)
     })
   }
@@ -125,7 +124,8 @@ export function createWorkspace(storage: Persistence) {
 
   function arrange(id: string) {
     return editGraph(id, async (tree, graph) => {
-      const { positions, routes } = await layoutGraph(graph)
+      const layoutEdges = [...graph.edges, ...(graph.composition ?? []).filter(c => !graph.edges.some(e => edgeId(e) === edgeId(c)))]
+      const { positions, routes } = await layoutGraph({ ...graph, edges: layoutEdges })
       for (const [docId, point] of positions) saveNodePosition(tree, docId, point)
       const arranged = { ...graph, nodes: graph.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
       tree.layout = { key: layoutKey(arranged), routes }

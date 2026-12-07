@@ -281,6 +281,10 @@
 .tt-danger { color: var(--tt-danger); }
 .tt-remove { margin-top: 15px; }
 .tt-alert {
+  position: relative;
+  z-index: 6;
+  margin: 60px 14px 0;
+  flex: none;
   display: flex;
   justify-content: space-between;
   align-items: center;
