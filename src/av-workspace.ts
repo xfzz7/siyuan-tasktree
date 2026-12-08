@@ -311,7 +311,10 @@ function recoveryData(schema: Schema, current: ReturnType<typeof readWorkspace>,
 // Restore only rows for documents that the current index positively identifies.
 export async function restoreMissingRows(schema: Schema, data: Awaited<ReturnType<typeof snapshot>>, recovery: Recovery) {
   const taskRows = rows(data.tasks), treeRows = rows(data.trees), edgeRows = rows(data.edges)
-  const missing = recovery.tasks.filter(task => !taskRows.has(task.id))
+  const taskPrimary = primary(data.tasks).key.id
+  const boundDocuments = new Set([...taskRows.values()].map(row =>
+    row.cells.get(taskPrimary)?.block?.id || text(row, schema.tasks.document)).filter(Boolean))
+  const missing = recovery.tasks.filter(task => !taskRows.has(task.id) && !boundDocuments.has(task.docID))
   if (!missing.length) return false
   const validity = await documentValidity(missing.map(task => task.docID))
   if ([...validity.values()].some(state => state === 'unknown')) throw new Error('无法确认备份任务文档状态，请稍后刷新。')
@@ -533,8 +536,15 @@ export function avWorkspace(plugin: string) {
     for (const row of [...current.edges.values(), ...current.orphanEdges]) {
       if ([schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => rowIDs.has(id)))) edgeIDs.add(row.id)
     }
-    for (const edge of recovery?.edges ?? []) if (rowIDs.has(edge.source) || rowIDs.has(edge.target)) edgeIDs.add(edge.id)
     const existingEdges = rows((await snapshot(schema)).edges)
+    for (const edge of recovery?.edges ?? []) {
+      const row = existingEdges.get(edge.id)
+      if (!row) continue
+      // A user may have rebound an edge since the checkpoint. Only use the
+      // backup to identify a deleted endpoint when that endpoint is now empty.
+      if ((rowIDs.has(edge.source) && !relation(row, schema.edges.source).length) ||
+          (rowIDs.has(edge.target) && !relation(row, schema.edges.target).length)) edgeIDs.add(edge.id)
+    }
     const operations: Operation[] = []
     const actualEdges = [...edgeIDs].filter(id => existingEdges.has(id))
     const actualTasks = [...current.tasks].filter(([id]) => deleted.has(id)).map(([, row]) => row.id)

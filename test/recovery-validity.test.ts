@@ -54,3 +54,13 @@ test('never restores a deleted or unknown document', async () => {
   await rejects(restoreMissingRows(schema, data, recovery))
   strictEqual(writes.length, 0)
 })
+
+test('does not restore a stale backup when the same document already has a different row', async () => {
+  const writes = api('exists')
+  const replacement = '20260101000000-ddddddd'
+  const rebound = { ...data, tasks: { keyValues: [{ key: { id: 'primary', type: 'block' }, values: [
+    { blockID: replacement, type: 'block', block: { id } },
+  ] }] } }
+  strictEqual(await restoreMissingRows(schema, rebound, recovery), false)
+  strictEqual(writes.length, 0)
+})
