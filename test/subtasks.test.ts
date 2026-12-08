@@ -45,7 +45,9 @@ test('moving a child follows the new hierarchy, preserving explicit membership a
   assert.deepEqual(before.edges[0], { source: 'child', target: 'parent', kind: 'hard', hierarchy: true })
   assert.equal(dependenciesFor(before, 'parent', { child }).hard.length, 1)
   assert.equal(dependenciesFor(before, 'parent', { child: { ...child, status: 'done' } }).hard.length, 0)
-  assert.equal(dependenciesFor(before, 'child', { parent }).hard.length, 0)
+  // The retained legacy override is inherited by the child and is therefore
+  // an existing deadlock; it remains visible rather than being discarded.
+  assert.equal(dependenciesFor(before, 'child', { parent }).hard.length, 1)
   const moved = doc('child', 'notebook', 'unrelated')
   assert.deepEqual(withSubtasks(saved, [parent, moved]).nodes.map(node => node.docId), ['parent'])
   saved.nodes.push({ docId: 'child', title: 'child', x: 3, y: 4 })
@@ -180,4 +182,15 @@ test('replacing an unavailable automatic child preserves its position and manual
   assert.ok(saved.excluded?.includes('child'))
   assert.deepEqual(saved.edges, [{ source: 'replacement', target: 'parent', kind: 'hard' }])
   assert.deepEqual(withSubtasks(saved, [parent, doc('replacement')]).nodes.map(node => node.docId), ['parent', 'replacement'])
+})
+
+test('an explicitly included descendant retains visible ancestor constraints across an excluded parent', () => {
+  const saved = tree()
+  saved.nodes.push({ docId: 'grandchild', title: 'grandchild', x: 3, y: 4 }, { docId: 'unrelated', title: 'unrelated', x: 8, y: 9 })
+  saved.excluded = ['child']
+  saved.edges = [{ source: 'unrelated', target: 'parent', kind: 'hard' }]
+  const graph = withSubtasks(saved, [parent, child, grandchild, unrelated])
+  assert.deepEqual(graph.composition, [{ source: 'grandchild', target: 'parent' }])
+  assert.equal(dependenciesFor(graph, 'grandchild', { parent, child, grandchild, unrelated }).hard.length, 1)
+  assert.throws(() => addDependency(graph, { source: 'grandchild', target: 'parent', kind: 'hard' }), /死锁/)
 })

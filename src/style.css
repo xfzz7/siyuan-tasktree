@@ -291,8 +291,10 @@
   background: var(--tt-alert-fill);
   overflow-wrap: anywhere;
 }
-.tt-notices { position: absolute; z-index: 4; right: 14px; bottom: 94px; left: 14px;
-  max-height: max(60px, calc(50% - 100px)); overflow-y: auto;
+/* Notices and the tree menu are siblings in tt-main's stacking context. Keep
+   this overlay above that menu and the canvas without intercepting the canvas. */
+.tt-notices { position: absolute; z-index: 6; right: 14px; bottom: min(94px, 15%); left: 14px;
+  max-height: min(40%, 220px); overflow-y: auto;
   display: grid; gap: 6px; justify-items: end; pointer-events: none; }
 .tt-notices .tt-alert { width: min(100%, 430px); box-sizing: border-box; border-radius: 8px;
   box-shadow: 0 4px 18px #0003; pointer-events: auto; }
@@ -372,3 +374,19 @@
 .tt-tree-delete { position: absolute; top: 50%; right: 5px; transform: translateY(-50%); width: 25px; height: 25px; padding: 0; border: 0; border-radius: 6px; background: var(--tt-panel); color: var(--tt-danger); font-size: 19px; line-height: 1; cursor: pointer; opacity: 0; }
 .tt-tree-row:hover .tt-tree-delete, .tt-tree-row:focus-within .tt-tree-delete { opacity: 1; }
 @media (hover: none) { .tt-tree-delete { opacity: 1; } }
+
+/* Composite containers are a visual projection; the SVG does not affect layout. */
+.tt-composite { position: relative; width: 100%; height: 100%; border-radius: 12px;
+  background: color-mix(in srgb, var(--b3-theme-background) 94%, var(--b3-theme-on-background)); }
+.tt-composite-border { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.tt-composite-border path { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.tt-composite-track { stroke: var(--tt-muted); opacity: .45; }
+.tt-composite-progress { stroke: var(--tt-edge-done); }
+.tt-composite-header { position: relative; display: flex; align-items: center; gap: 8px; height: 62px; padding: 0 14px; }
+.tt-composite-title { min-width: 0; }
+.tt-composite-title strong, .tt-composite-title small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tt-composite-title small { color: var(--tt-muted); font-size: 11px; }
+.tt-composite-toggle { border: 0; padding: 4px; background: transparent; color: inherit; cursor: pointer; font-size: 16px; }
+.tt-composite .vue-flow__handle { width: 10px; height: 10px; border: 2px solid var(--b3-theme-background); background: var(--tt-muted); }
+.tt-composite[data-focus="quiet"] { opacity: .45; }
+.tt-proxy-edge-label { position: absolute; pointer-events: auto; padding: 2px 5px; border-radius: 4px; background: var(--b3-theme-background); color: var(--tt-muted); font-size: 10px; }

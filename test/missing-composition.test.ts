@@ -16,3 +16,11 @@ test('a remembered unavailable explicit child still contributes to parent progre
   // A live moved document takes precedence over stale recovery data.
   assert.deepEqual(withSubtasks(tree, [parent, { ...child, ancestors: ['box'] }]).composition, [])
 })
+
+test('unavailable completed children do not falsely complete their aggregate', async () => {
+  const { aggregateTasks } = await import('../src/graph.ts')
+  const parent: TaskDocument = { id: 'p', title: 'parent', path: '/p', status: 'done' }
+  const child: TaskDocument = { id: 'c', title: 'child', path: '', status: 'done', ancestors: ['p'], missing: true }
+  assert.equal(aggregateTasks({ p: parent, c: child }).p.status, 'todo')
+  assert.equal(aggregateTasks({ p: parent, c: { ...child, missing: undefined, path: '/c' } }).p.status, 'done')
+})

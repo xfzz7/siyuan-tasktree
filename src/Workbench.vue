@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
-import { childProgress, dependenciesFor, edgeId } from './graph'
+import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock } from './graph'
 import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport } from './graph'
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
 import { nodeID } from './av'
@@ -45,12 +45,17 @@ const creating = ref(false)
 const createdDoc = ref('')
 const tree = computed(() => state.workspace.trees.find(item => item.id === treeId.value))
 const member = computed(() => tree.value?.nodes.find(node => node.docId === selected.value))
-const doc = computed(() => member.value && state.documents[member.value.docId])
+const doc = computed(() => {
+  const value = member.value && state.documents[member.value.docId]
+  return value && !value.missing ? value : undefined
+})
 const edge = computed(() => tree.value?.edges.find(item => edgeId(item) === selectedEdge.value))
 const pending = computed(() => tree.value && member.value
   ? dependenciesFor(tree.value, member.value.docId, state.documents)
   : { hard: [], soft: [] })
-const progress = computed(() => tree.value && selected.value ? childProgress(tree.value, selected.value, state.documents) : { done: 0, total: 0 })
+const aggregates = computed(() => aggregateTasks(state.documents))
+const progress = computed(() => aggregates.value[selected.value])
+const deadlocked = computed(() => !!tree.value && hasExecutionDeadlock(tree.value))
 const incoming = computed(() => tree.value?.edges.filter(item => item.target === selected.value) ?? [])
 const outgoing = computed(() => tree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
@@ -279,6 +284,12 @@ function connect({ source, target }: Connection, kind: DependencyKind = 'soft') 
 function move(id: string, point: Point, settled: () => void) {
   void props.model.moveNode(treeId.value, id, point).catch(error => { notice.value = message(error) }).finally(settled)
 }
+function moveMany(positions: Record<string, Point>, settled: () => void) {
+  void props.model.moveNodes(treeId.value, positions).catch(error => { notice.value = message(error) }).finally(settled)
+}
+function collapse(id: string, collapsed: boolean) {
+  void props.model.setCollapsed(treeId.value, id, collapsed).catch(error => { notice.value = message(error) })
+}
 function saveViewport(position: Viewport) {
   if (props.mobile || !tree.value?.nodes.length) return
   const old = tree.value.viewport
@@ -294,7 +305,7 @@ function layout() {
 }
 
 function open(id: string) {
-  if (state.documents[id]) props.openDocument(id)
+  if (state.documents[id] && !state.documents[id].missing) props.openDocument(id)
 }
 
 function updateStatus(status: TaskStatus) {
@@ -365,12 +376,15 @@ function confirmRemoval() {
           </div>
         </div>
       </details>
-      <div v-if="visibleError || notice || tree?.hiddenEdgeCount" class="tt-notices">
+      <div v-if="visibleError || notice || tree?.hiddenEdgeCount || deadlocked" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
         <p v-if="tree?.hiddenEdgeCount" class="tt-alert" role="status">
           {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
+        </p>
+        <p v-if="deadlocked" class="tt-alert" role="status">
+          现有硬依赖与任务组成关系形成执行死锁。依赖数据已保留，请检查并调整依赖或文档层级。
         </p>
       </div>
       <div v-if="!tree" class="tt-empty">
@@ -395,13 +409,13 @@ function confirmRemoval() {
             <TaskCanvas :key="tree.id" ref="canvas" :tree="tree" :documents="state.documents"
               :selected="selected" :selected-edge="selectedEdge" :mobile="mobile"
               @select="selectNode" @select-edge="selectEdge" @open="open" @connect="connect"
-              @move="move" @viewport="saveViewport" />
+              @move="move" @move-many="moveMany" @collapse="collapse" @viewport="saveViewport" />
             <div class="tt-empty tt-graph-empty" v-if="!tree.nodes.length">
               <span aria-hidden="true" class="tt-empty-icon">◇</span>
               <h2>添加第一个任务</h2>
               <p>在思源文档树中右键文档，选择「加入任务树」。</p>
             </div>
-            <span v-else class="tt-legend">点状线表示组成 · 从节点右侧连接到后续节点左侧建立依赖 · 双击打开文档</span>
+            <span v-else class="tt-legend">容器表示组成 · 从节点右侧连接到后续节点左侧建立依赖 · 双击打开文档</span>
           </div>
           <aside class="tt-detail" v-if="member || edge" aria-label="任务与依赖详情">
             <button class="tt-btn tt-icon-btn tt-close" aria-label="关闭详情" @click="selectNode('')">×</button>
@@ -411,14 +425,15 @@ function confirmRemoval() {
               <p class="tt-path" v-if="doc">{{ doc.path }}</p>
               <button v-if="doc" class="tt-btn" @click="open(member.docId)">打开思源文档 ↗</button>
               <template v-if="doc">
-                <p v-if="progress.total" class="tt-hint">直接子任务：{{ progress.done }}/{{ progress.total }} 已完成。父任务状态由你独立设置。</p>
+                <p v-if="progress?.composite" class="tt-hint">聚合进度：{{ progress.done }}/{{ progress.total }} 个原子任务已完成（{{ Math.round(progress.percent) }}%）。状态由子任务计算。</p>
                 <h3>任务状态</h3>
-                <div class="tt-states">
+                <p v-if="progress?.composite" class="tt-hint">{{ statusLabels[progress.status] }}</p>
+                <div v-else class="tt-states">
                   <button v-for="status in statuses" :key="status" class="tt-btn" :aria-pressed="doc.status === status"
                     :disabled="busy || doc.status === status || (status !== 'todo' && !!pending.hard.length)"
                     @click="updateStatus(status)">{{ statusLabels[status] }}</button>
                 </div>
-                <p class="tt-hint" v-if="pending.hard.length">完成全部硬依赖后可推进任务。</p>
+                <p class="tt-hint" v-if="pending.hard.length">存在未完成的硬依赖<span v-if="doc.status !== 'todo'">，当前执行状态与依赖约束冲突</span>。</p>
                 <p class="tt-hint" v-else-if="pending.soft.length">有尚未完成的软依赖，仍可推进任务。</p>
               </template>
               <template v-else>

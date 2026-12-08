@@ -16,10 +16,74 @@ const verticalGap = 34
 const horizontalGap = 76
 let engine: InstanceType<typeof ELK> | undefined
 
+// Pack each composition subtree as a rectangle. All returned positions are
+// absolute, matching stored coordinates; Vue Flow converts them on projection.
+function layoutComposition(tree: LayoutInput) {
+  const ids = new Set(tree.nodes.map(node => node.docId))
+  const children = new Map<string, string[]>()
+  const parent = new Set<string>()
+  const parents = new Map<string, string>()
+  for (const { source, target } of tree.composition ?? []) {
+    if (!ids.has(source) || !ids.has(target) || source === target) continue
+    parent.add(source)
+    parents.set(source, target)
+    children.set(target, [...(children.get(target) ?? []), source])
+  }
+  // Order sibling subtrees by their dependencies where possible. An edge
+  // between nested nodes orders the immediate subtrees containing them.
+  function orderSiblings(siblings: string[]) {
+    const set = new Set(siblings)
+    function owner(id: string) {
+      const visited = new Set<string>()
+      while (!set.has(id) && parents.has(id) && !visited.has(id)) {
+        visited.add(id); id = parents.get(id)!
+      }
+      return set.has(id) ? id : undefined
+    }
+    const successors = new Map(siblings.map(id => [id, new Set<string>()]))
+    const degree = new Map(siblings.map(id => [id, 0]))
+    for (const edge of tree.edges) {
+      const from = owner(edge.source), to = owner(edge.target)
+      if (!from || !to || from === to || successors.get(from)!.has(to)) continue
+      successors.get(from)!.add(to); degree.set(to, degree.get(to)! + 1)
+    }
+    const ready = siblings.filter(id => degree.get(id) === 0)
+    const result: string[] = []
+    while (ready.length) {
+      const id = ready.shift()!; result.push(id)
+      for (const next of successors.get(id)!) {
+        degree.set(next, degree.get(next)! - 1)
+        if (!degree.get(next)) ready.push(next)
+      }
+    }
+    return result.length === siblings.length ? result : siblings
+  }
+  type Item = { id: string; width: number; height: number; children: Item[] }
+  function build(id: string, path = new Set<string>()): Item {
+    if (path.has(id)) return { id, ...taskNodeSize, children: [] }
+    const nested = orderSiblings(children.get(id) ?? []).map(child => build(child, new Set(path).add(id)))
+    if (!nested.length) return { id, ...taskNodeSize, children: [] }
+    return { id, width: Math.max(taskNodeSize.width, 48 + nested.reduce((sum, item) => sum + item.width, 0) + 34 * (nested.length - 1)),
+      height: 96 + Math.max(...nested.map(item => item.height)), children: nested }
+  }
+  const roots = orderSiblings(tree.nodes.filter(node => !parent.has(node.docId)).map(node => node.docId)).map(id => build(id))
+  const positions = new Map<string, Point>()
+  function place(item: Item, x: number, y: number) {
+    positions.set(item.id, { x, y })
+    let offset = x + 24
+    for (const child of item.children) { place(child, offset, y + 72); offset += child.width + 34 }
+  }
+  let x = 0
+  for (const root of roots) { place(root, x, 0); x += root.width + 76 }
+  // Do not use routes from a flat graph for nested endpoints.
+  return { positions, routes: {} as Record<string, Point[]> }
+}
+
 export async function layoutGraph(tree: LayoutInput) {
+  if (tree.composition?.length) return layoutComposition(tree)
   const links = [
     ...tree.edges.map(edge => ({ ...edge, id: `${edge.source}:${edge.target}` })),
-    ...(tree.composition ?? []).map(edge => ({ ...edge, id: compositionEdgeId(edge) })),
+
   ]
   const connected = new Set(links.flatMap(edge => [edge.source, edge.target]))
   const positions = new Map<string, Point>()

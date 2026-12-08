@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { edgeId, layoutKey, withSubtasks } from '../src/graph.ts'
 import type { Dependency, Point, TaskTree } from '../src/graph.ts'
-import { compositionEdgeId, layoutGraph, taskNodeSize } from '../src/layout.ts'
+import { layoutGraph, taskNodeSize } from '../src/layout.ts'
 
 const node = (docId: string) => ({ docId, title: docId, x: 40, y: 40 })
 const soft = (source: string, target: string): Dependency => ({ source, target, kind: 'soft' })
@@ -64,14 +64,15 @@ test('layout handles single-node trees and packs isolated cards deterministicall
   assert.ok(positions.get('b')!.x > positions.get('a')!.x)
 })
 
-test('routes composition independently when it shares endpoints with a dependency', async () => {
+test('lays out composition as nested containers without creating composition routes', async () => {
   const relation = { source: 'a', target: 'b' }
   const { positions, routes } = await layoutGraph({
     nodes: ['a', 'b'].map(node), edges: [soft('a', 'b')], composition: [relation],
   })
   assert.equal(positions.size, 2)
-  assert.ok(Object.hasOwn(routes, edgeId(relation)))
-  assert.ok(Object.hasOwn(routes, compositionEdgeId(relation)))
+  assert.deepEqual(routes, {})
+  assert.ok(positions.get('a')!.x > positions.get('b')!.x)
+  assert.ok(positions.get('a')!.y > positions.get('b')!.y)
 })
 
 test('stored routes apply only to the positions and edges that produced them', () => {
@@ -81,4 +82,13 @@ test('stored routes apply only to the positions and edges that produced them', (
   assert.deepEqual(withSubtasks(tree, []).layout?.routes, routes)
   tree.nodes[0].y += 15
   assert.equal(withSubtasks(tree, []).layout, undefined)
+})
+
+test('nested layout orders sibling subtrees using dependencies between their descendants', async () => {
+  const { positions } = await layoutGraph({
+    nodes: ['root', 'later', 'earlier', 'leaf'].map(node),
+    composition: [{ source: 'later', target: 'root' }, { source: 'earlier', target: 'root' }, { source: 'leaf', target: 'earlier' }],
+    edges: [{ source: 'leaf', target: 'later' }],
+  })
+  assert.ok(positions.get('earlier')!.x < positions.get('later')!.x)
 })
