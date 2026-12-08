@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { addDependency, dependenciesFor, edgeId, layoutKey, removeMember, replaceMember, saveNodePosition, withSubtasks } from './graph'
+import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { layoutGraph } from './layout'
@@ -34,7 +34,9 @@ export function createWorkspace(storage: Persistence) {
   }
 
   function publish(workspace: Workspace, documents: TaskDocument[]) {
-    state.documents = Object.fromEntries(documents.map(doc => [doc.id, doc]))
+    const global = new Map<string, TaskDocument>(workspace.trees.flatMap(tree => tree.missingDocuments ?? []).map(doc => [doc.id, { ...doc, status: 'todo', missing: true as const }]))
+    for (const doc of documents) global.set(doc.id, doc)
+    state.documents = Object.fromEntries(global)
     state.workspace = { ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) }
   }
 
@@ -92,6 +94,10 @@ export function createWorkspace(storage: Persistence) {
     return editGraph(id, (tree, graph) => {
       const edge = graph.edges.find(item => edgeId(item) === dependencyId)
       if (!edge) throw new Error('这条依赖已不存在。')
+      if (kind === 'hard' && edge.kind !== 'hard' &&
+          wouldCreateExecutionDeadlock({ ...graph, edges: graph.edges.filter(item => item !== edge) }, { ...edge, kind })) {
+        throw new Error('这条硬依赖与任务组成关系共同形成执行死锁，请调整依赖或任务层级。')
+      }
       if (edge.hierarchy) (tree.childKinds ??= {})[edge.target + ':' + edge.source] = kind
       else tree.edges.find(item => edgeId(item) === dependencyId)!.kind = kind
     })
@@ -99,10 +105,8 @@ export function createWorkspace(storage: Persistence) {
 
   function deleteEdge(id: string, dependencyId: string) {
     return editGraph(id, (tree, graph) => {
-      if (graph.edges.some(edge => edge.hierarchy && edgeId(edge) === dependencyId)) {
-        throw new Error('父子依赖随思源文档层级更新。')
-      }
-      tree.edges = tree.edges.filter(edge => edgeId(edge) !== dependencyId)
+      if (!graph.edges.some(edge => edgeId(edge) === dependencyId)) throw new Error('这条依赖已不存在。')
+      removeDependency(tree, dependencyId)
     })
   }
 
@@ -120,6 +124,25 @@ export function createWorkspace(storage: Persistence) {
         saveNodePosition(tree, docId, point)
         delete tree.layout
       }
+    })
+  }
+
+  function moveNodes(id: string, positions: Record<string, Point>) {
+    return editGraph(id, (tree, graph) => {
+      const members = new Set(graph.nodes.map(node => node.docId))
+      for (const [docId, point] of Object.entries(positions)) {
+        if (members.has(docId)) saveNodePosition(tree, docId, point)
+      }
+      delete tree.layout
+    })
+  }
+
+  function setCollapsed(id: string, docId: string, collapsed: boolean) {
+    return editTree(id, tree => {
+      const next = new Set(tree.collapsed ?? [])
+      if (collapsed) next.add(docId)
+      else next.delete(docId)
+      tree.collapsed = [...next]
     })
   }
 
@@ -160,16 +183,21 @@ export function createWorkspace(storage: Persistence) {
       if (!graph.nodes.some(node => node.docId === id)) throw new Error('这张任务树中已没有该节点。')
       const documents = Object.fromEntries(index)
       if (!documents[id]) throw new Error('找不到这篇思源文档。')
-      if (status !== 'todo' && status !== documents[id].status && dependenciesFor(graph, id, documents).hard.length) {
+      const global = Object.fromEntries(workspace.trees.flatMap(item => item.missingDocuments ?? []).map(doc => [doc.id, { ...doc, status: 'todo' as const, missing: true as const }]))
+      Object.assign(global, documents)
+      if (aggregateTasks(global)[id]?.composite) throw new Error('聚合任务状态由子任务计算，请修改原子任务的状态。')
+      if (status !== 'todo' && status !== documents[id].status && dependenciesFor(graph, id, global).hard.length) {
         throw new Error('请先完成当前树中的硬依赖。')
       }
       await storage.setStatus(id, status)
       documents[id].status = status
+      // Recompute and materialize all affected ancestors before publishing.
+      await storage.sync(workspace, index, false)
       publish(workspace, Object.values(documents))
     })
   }
 
-  return { state, dashboardID: storage.dashboardID, refresh, edit, editTree, addDocument, changeStatus, connect, setEdgeKind, deleteEdge, removeNode, moveNode, arrange }
+  return { state, dashboardID: storage.dashboardID, refresh, edit, editTree, addDocument, changeStatus, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, arrange }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

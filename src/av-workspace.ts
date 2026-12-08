@@ -3,13 +3,14 @@ import type { Cell, DatabaseRef, Operation, Row } from './av'
 import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, parseSchema, readOption, readSchema, restoreSchemaFromHistory, saveSchema, schemaAttrs, sourceOptions, statusOptions } from './av-schema'
 import type { Schema } from './av-schema'
 import { formatDashboard, simplifyTaskMembershipView } from './av-dashboard'
-import { parseWorkspace, withSubtasks } from './graph'
+import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { jsonFile, pluginStorage, readDirectory, readDocuments, readTreeDocuments, request } from './siyuan'
+import { rememberedUnderRoot } from './recovery-membership'
 
 type Origin = keyof typeof sourceOptions
 type StoredEdge = Dependency & { tree: string; origin: Origin }
-type TreeLayout = Pick<TaskTree, 'viewport' | 'layout' | 'childPositions'> & { positions: Record<string, Point> }
+type TreeLayout = Pick<TaskTree, 'viewport' | 'layout' | 'childPositions' | 'collapsed'> & { positions: Record<string, Point> }
 type Layouts = Record<string, TreeLayout>
 type Documents = Map<string, TaskDocument>
 const databaseRoles = ['trees', 'tasks', 'edges'] as const
@@ -137,10 +138,20 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   const explicit = new Map<string, string[]>()
   const effective = new Map<string, string[]>()
   const required = new Map<string, string>()
+  // Exclusion is a per-tree presentation/membership choice. It must not remove
+  // descendants from the shared composition of a task that is still in a tree.
+  const globalTasks = new Map<string, TaskDocument>()
   const targetEdges = new Map<string, { edge: StoredEdge; effective: boolean }>()
   for (const tree of workspace.trees) {
     const treeItem = treeRows.get(tree.id)!.id
     const graph = withSubtasks(tree, [...docs.values()])
+    const globalGraph = withSubtasks({ ...tree, excluded: [] }, [...docs.values()])
+    const missing = new Map((tree.missingDocuments ?? []).map(doc => [doc.id, doc]))
+    for (const node of globalGraph.nodes) {
+      const doc = docs.get(node.docId) ?? missing.get(node.docId)
+      if (doc) globalTasks.set(node.docId, docs.has(node.docId) ? doc : { ...doc, missing: true })
+      required.set(node.docId, node.title)
+    }
     for (const node of graph.nodes) {
       required.set(node.docId, node.title)
       effective.set(node.docId, [...(effective.get(node.docId) ?? []), treeItem])
@@ -161,9 +172,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
         record({ source, target, kind }, 'override', activeParent.has(source + ':' + target))
       }
     }
-    for (const edge of graph.edges) {
-      if (edge.hierarchy && !tree.childKinds?.[edge.target + ':' + edge.source]) record(edge, 'generated', true)
-    }
+
   }
 
   const knownTreeItems = new Set([...treeRows.values()].map(row => row.id))
@@ -172,7 +181,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     for (const [id, row] of current.tasks) {
       const explicitItems = relation(row, schema.tasks.explicit)
       const previousItems = [...explicitItems, ...relation(row, schema.tasks.effective)]
-      if (effective.has(id) || explicitItems.some(item => !knownTreeItems.has(item)) ||
+      if (required.has(id) || effective.has(id) || explicitItems.some(item => !knownTreeItems.has(item)) ||
         !previousItems.some(item => knownTreeItems.has(item))) continue
       removedTasks.add(row.id)
       taskRows.delete(id)
@@ -196,6 +205,20 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[status]))
       statuses.set(id, status)
     }
+  }
+  const input = Object.fromEntries([...globalTasks].map(([id, doc]) => [id, {
+    // An unavailable document cannot prove completion. Keep its stored status
+    // for recovery but conservatively count it as unfinished until it returns.
+    ...doc, status: doc.missing ? 'todo' : statuses.get(id) ?? 'todo',
+  }]))
+  const statusChanges: { id: string; before: TaskStatus; after: TaskStatus }[] = []
+  for (const [id, aggregate] of Object.entries(aggregateTasks(input))) {
+    if (!aggregate.composite || statuses.get(id) === aggregate.status) continue
+    const row = taskRows.get(id)
+    if (!row) continue
+    statusChanges.push({ id, before: statuses.get(id) ?? 'todo', after: aggregate.status })
+    set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[aggregate.status]))
+    statuses.set(id, aggregate.status)
   }
   for (const [id, row] of taskRows) {
     if (writeSources) {
@@ -245,12 +268,12 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     const removed = [...current.treeRows].filter(([id]) => !keepTrees.has(id)).map(([, row]) => row.id)
     if (removed.length) operations.push(removeRows(schema.trees, removed))
   }
-  return { operations, statuses }
+  return { operations, statuses, statusChanges }
 }
 
 function layoutData(workspace: Workspace): Layouts {
   return Object.fromEntries(workspace.trees.map(tree => [tree.id, {
-    viewport: tree.viewport, layout: tree.layout, childPositions: tree.childPositions,
+    viewport: tree.viewport, layout: tree.layout, childPositions: tree.childPositions, collapsed: tree.collapsed,
     positions: Object.fromEntries(tree.nodes.map(({ docId, x, y }) => [docId, { x, y }])),
   }]))
 }
@@ -291,8 +314,9 @@ async function restoreMissingRows(schema: Schema, data: Awaited<ReturnType<typeo
   if (!missing.length) return false
   const stillExists = new Set((await readDocuments(missing.map(task => task.docID))).map(doc => doc.id))
   const backups = new Map(recovery.edges.map(edge => [edge.id, edge]))
+  const roots = recovery.tasks.filter(task => task.treeItems.some(id => treeRows.has(id))).map(task => task.docID)
   const restorable = missing.filter(task => !stillExists.has(task.docID) &&
-    (task.treeItems.some(id => treeRows.has(id)) || task.effectiveItems?.some(id => treeRows.has(id)) || [...edgeRows.values()].some(row => {
+    (task.treeItems.some(id => treeRows.has(id)) || task.effectiveItems?.some(id => treeRows.has(id)) || rememberedUnderRoot(task.ancestors, roots) || [...edgeRows.values()].some(row => {
       const backup = backups.get(row.id)
       return relation(row, schema.edges.tree).length === 1 &&
         ((backup?.source === task.id && !relation(row, schema.edges.source).length) ||
@@ -330,6 +354,9 @@ export function avWorkspace(plugin: string) {
   const location = pluginStorage(plugin, 'av-location.json')
   const recoveryFile = pluginStorage(plugin, 'av-recovery.json')
   const backupFile = pluginStorage(plugin, 'av-backup.json')
+  const compositionBackupFile = pluginStorage(plugin, 'av-before-composition.json')
+  const aggregateBackupFile = pluginStorage(plugin, 'av-before-aggregate.json')
+  const aggregateReportFile = pluginStorage(plugin, 'aggregate-migration-report.json')
   let schema: Schema
   let current: ReturnType<typeof readWorkspace>
   let recovery: Recovery | undefined
@@ -487,16 +514,18 @@ export function avWorkspace(plugin: string) {
       recovery = (savedRecovery as Recovery | null) ?? undefined
       const restored = recovery && await restoreMissingRows(schema, data, recovery)
       current = readWorkspace(schema, restored ? await snapshot(schema) : data, layouts)
-      // Only keep a remembered automatic child when its document is truly unavailable.
+      // Keep remembered hierarchy for any member when its document is truly unavailable,
+      // including explicit members, so their parent progress remains stable.
       // A document that still exists elsewhere was moved, and must not leave a ghost.
-      const candidates = (recovery?.tasks ?? []).filter(task => task.ancestors?.length && task.effectiveItems?.length &&
+      const candidates = (recovery?.tasks ?? []).filter(task => task.ancestors?.length &&
         current.tasks.has(task.docID) && !current.tasks.get(task.docID)!.cells.get(current.taskPrimary)?.block?.id)
       const available = new Set((await readDocuments(candidates.map(task => task.docID))).map(doc => doc.id))
       for (const task of candidates) {
         if (available.has(task.docID)) continue
         for (const tree of current.workspace.trees) {
           const row = current.treeRows.get(tree.id)
-          if (!row || !task.effectiveItems!.includes(row.id) || task.treeItems.includes(row.id)) continue
+          if (!row || !(task.effectiveItems?.includes(row.id) ||
+            rememberedUnderRoot(task.ancestors, tree.nodes.map(node => node.docId)))) continue
           ;(tree.missingDocuments ??= []).push({ id: task.docID, title: task.title, path: '', status: task.status, ancestors: task.ancestors })
         }
       }
@@ -504,7 +533,7 @@ export function avWorkspace(plugin: string) {
     },
     async sync(workspace: Workspace, docs: Documents, writeSources: boolean) {
       lastDocuments = docs
-      const { operations, statuses } = planUpdates(schema, current, workspace, docs, writeSources, false)
+      const { operations, statuses, statusChanges } = planUpdates(schema, current, workspace, docs, writeSources, false)
       let nextSchema = schema
       if (writeSources) {
         const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length)
@@ -513,6 +542,22 @@ export function avWorkspace(plugin: string) {
           nextSchema = { ...schema, excluded }
           operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
         }
+      }
+      // The rolling backup is updated after sync. Preserve the last pre-upgrade
+      // database snapshot before deleting generated hierarchy rows, once only.
+      if ([...current.edges.values(), ...current.orphanEdges].some(row => option(row, schema.edges.origin) === sourceOptions.generated.name) &&
+          !await compositionBackupFile.load()) {
+        await compositionBackupFile.save({ version: 1, schema, databases: await snapshot(schema), layouts, recovery } satisfies FullBackup)
+      }
+      // Keep a separate pre-aggregation checkpoint even for installations that
+      // already passed the earlier composition migration. Never replace it.
+      if (!await aggregateBackupFile.load()) {
+        await aggregateBackupFile.save({ version: 1, schema, databases: await snapshot(schema), layouts, recovery } satisfies FullBackup)
+      }
+      if (!await aggregateReportFile.load()) {
+        const overrides = workspace.trees.flatMap(tree => Object.entries(tree.childKinds ?? {}).map(([pair, kind]) => ({ tree: tree.id, pair, kind })))
+        await aggregateReportFile.save({ version: 1, statusChanges, overrides })
+        if (overrides.length) await request('notification/pushMsg', { msg: 'TaskTree 保留了旧父子依赖覆盖；它们可能与新的组成规则冲突，请检查迁移报告。', timeout: 10000 }).catch(() => undefined)
       }
       await transaction(operations)
       schema = nextSchema
@@ -526,6 +571,9 @@ export function avWorkspace(plugin: string) {
       if (operations.length) current = readWorkspace(schema, await snapshot(schema), layouts)
       await checkpoint()
       for (const doc of docs.values()) doc.status = statuses.get(doc.id) ?? 'todo'
+      for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {
+        doc.status = statuses.get(doc.id) ?? doc.status
+      }
     },
     async setStatus(id: string, status: TaskStatus) {
       const task = current.tasks.get(id) ?? readWorkspace(schema, await snapshot(schema), {}).tasks.get(id)
