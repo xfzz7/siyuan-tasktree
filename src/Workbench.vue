@@ -297,10 +297,11 @@ function saveViewport(position: Viewport) {
   void editTree(item => { item.viewport = position }).catch(error => { notice.value = message(error) })
 }
 function layout() {
+  const requestedTree = treeId.value
   void run(async () => {
-    await props.model.arrange(treeId.value)
+    await props.model.arrange(requestedTree)
     await nextTick()
-    await canvas.value?.fit(0.1)
+    if (treeId.value === requestedTree) await canvas.value?.fit(0.1)
   })
 }
 

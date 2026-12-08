@@ -220,7 +220,7 @@ defineExpose({ fit })
         <Handle type="target" :position="Position.Left" title="前置任务入口" />
         <header class="tt-composite-header">
           <button class="tt-composite-toggle nodrag" :aria-label="data.collapsed ? '展开任务' : '折叠任务'"
-            :aria-expanded="!data.collapsed" @click.stop="emit('collapse', id, !data.collapsed)">{{ data.collapsed ? '▸' : '▾' }}</button>
+            :aria-expanded="!data.collapsed" :title="data.collapsed ? '展开任务' : '折叠任务'" @click.stop="emit('collapse', id, !data.collapsed)">{{ data.collapsed ? '▸' : '▾' }}</button>
           <div class="tt-composite-title" :class="{ popover__block: data.tone !== 'missing' && !dragging && !connecting }" :data-id="id">
             <strong>{{ data.title }}</strong>
             <small>{{ data.label }} · {{ Math.round(data.percent) }}% · {{ data.count }}</small>

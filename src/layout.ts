@@ -1,12 +1,16 @@
 import ELK from 'elkjs/lib/elk.bundled.js'
 import type { ElkNode } from 'elkjs/lib/elk-api.js'
+import { projectCanvas } from './canvas-projection.ts'
+import type { TaskTree } from './graph'
 
 export const taskNodeSize = { width: 192, height: 62 }
 type Point = { x: number; y: number }
 type LayoutInput = {
-  nodes: { docId: string }[]
+  nodes: { docId: string; x?: number; y?: number; title?: string }[]
   edges: { source: string; target: string }[]
   composition?: { source: string; target: string }[]
+  collapsed?: string[]
+  childPositions?: Record<string, Point>
 }
 
 export const compositionEdgeId = (edge: { source: string; target: string }) =>
@@ -16,66 +20,97 @@ const verticalGap = 34
 const horizontalGap = 76
 let engine: InstanceType<typeof ELK> | undefined
 
-// Pack each composition subtree as a rectangle. All returned positions are
-// absolute, matching stored coordinates; Vue Flow converts them on projection.
-function layoutComposition(tree: LayoutInput) {
-  const ids = new Set(tree.nodes.map(node => node.docId))
-  const children = new Map<string, string[]>()
-  const parent = new Set<string>()
-  const parents = new Map<string, string>()
-  for (const { source, target } of tree.composition ?? []) {
-    if (!ids.has(source) || !ids.has(target) || source === target) continue
-    parent.add(source)
-    parents.set(source, target)
-    children.set(target, [...(children.get(target) ?? []), source])
-  }
-  // Order sibling subtrees by their dependencies where possible. An edge
-  // between nested nodes orders the immediate subtrees containing them.
-  function orderSiblings(siblings: string[]) {
-    const set = new Set(siblings)
+// Lay out visible sibling groups bottom-up. Cross-container edges are projected
+// onto siblings at their lowest common parent; these are layout-only edges.
+async function layoutComposition(tree: LayoutInput) {
+  const input = { ...tree, id: '', name: '', nodes: tree.nodes.map(n => ({ ...n, title: n.title ?? n.docId, x: n.x ?? 0, y: n.y ?? 0 })), edges: tree.edges.map(e => ({ ...e, kind: 'soft' as const })) } as TaskTree
+  const projection = projectCanvas(input)
+  const visible = new Set(projection.visible.map(node => node.docId))
+  const parent = projection.parent
+  const visibleChildren = (id: string) => (projection.children.get(id) ?? []).filter(child => visible.has(child))
+  const roots = projection.visible.filter(node => !parent.has(node.docId)).map(node => node.docId)
+  const sizes = new Map<string, { width: number; height: number }>()
+  const local = new Map<string, Point>()
+  engine ??= new ELK({ algorithms: ['layered'] })
+  const edges = projection.edgeGroups
+
+  async function group(ids: string[]) {
+    if (!ids.length) return { width: 0, height: 0 }
+    const members = new Set(ids)
     function owner(id: string) {
-      const visited = new Set<string>()
-      while (!set.has(id) && parents.has(id) && !visited.has(id)) {
-        visited.add(id); id = parents.get(id)!
+      const seen = new Set<string>()
+      while (!members.has(id) && parent.has(id) && !seen.has(id)) { seen.add(id); id = parent.get(id)! }
+      return members.has(id) ? id : undefined
+    }
+    const links = new Map<string, { source: string; target: string }>()
+    for (const edge of edges) {
+      const source = owner(edge.source), target = owner(edge.target)
+      if (source && target && source !== target) links.set(`${source}:${target}`, { source, target })
+    }
+    // Isolated siblings are packed into rows instead of a single long strip.
+    const connected = new Set([...links.values()].flatMap(edge => [edge.source, edge.target]))
+    let width = 0, height = 0
+    if (connected.size) {
+      const graph: ElkNode = { id: 'group', layoutOptions: {
+        'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.edgeRouting': 'ORTHOGONAL',
+        'elk.padding': '[top=0,left=0,bottom=0,right=0]', 'elk.spacing.nodeNode': '34',
+        'elk.layered.spacing.nodeNodeBetweenLayers': '76', 'elk.randomSeed': '1',
+      }, children: ids.filter(id => connected.has(id)).map(id => ({ id, ...sizes.get(id)! })),
+      edges: [...links].map(([id, edge]) => ({ id, sources: [edge.source], targets: [edge.target] })) }
+      const result = await engine!.layout(graph)
+      for (const node of result.children ?? []) {
+        if (node.x === undefined || node.y === undefined) throw new Error('自动布局未返回完整的节点坐标。')
+        local.set(node.id, { x: node.x, y: node.y })
+        const size = sizes.get(node.id)!
+        width = Math.max(width, node.x + size.width); height = Math.max(height, node.y + size.height)
       }
-      return set.has(id) ? id : undefined
     }
-    const successors = new Map(siblings.map(id => [id, new Set<string>()]))
-    const degree = new Map(siblings.map(id => [id, 0]))
-    for (const edge of tree.edges) {
-      const from = owner(edge.source), to = owner(edge.target)
-      if (!from || !to || from === to || successors.get(from)!.has(to)) continue
-      successors.get(from)!.add(to); degree.set(to, degree.get(to)! + 1)
+    const isolated = ids.filter(id => !connected.has(id))
+    if (isolated.length) {
+      const columns = Math.max(1, Math.ceil(Math.sqrt(isolated.length)))
+      const startY = height ? height + 34 : 0
+      let rowY = startY, rowHeight = 0, x = 0
+      isolated.forEach((id, i) => {
+        if (i && i % columns === 0) { rowY += rowHeight + 34; rowHeight = 0; x = 0 }
+        const size = sizes.get(id)!
+        local.set(id, { x, y: rowY }); x += size.width + 34
+        width = Math.max(width, x - 34); rowHeight = Math.max(rowHeight, size.height)
+        height = Math.max(height, rowY + rowHeight)
+      })
     }
-    const ready = siblings.filter(id => degree.get(id) === 0)
-    const result: string[] = []
-    while (ready.length) {
-      const id = ready.shift()!; result.push(id)
-      for (const next of successors.get(id)!) {
-        degree.set(next, degree.get(next)! - 1)
-        if (!degree.get(next)) ready.push(next)
-      }
-    }
-    return result.length === siblings.length ? result : siblings
+    return { width, height }
   }
-  type Item = { id: string; width: number; height: number; children: Item[] }
-  function build(id: string, path = new Set<string>()): Item {
-    if (path.has(id)) return { id, ...taskNodeSize, children: [] }
-    const nested = orderSiblings(children.get(id) ?? []).map(child => build(child, new Set(path).add(id)))
-    if (!nested.length) return { id, ...taskNodeSize, children: [] }
-    return { id, width: Math.max(taskNodeSize.width, 48 + nested.reduce((sum, item) => sum + item.width, 0) + 34 * (nested.length - 1)),
-      height: 96 + Math.max(...nested.map(item => item.height)), children: nested }
+  async function measure(id: string): Promise<void> {
+    const children = visibleChildren(id)
+    for (const child of children) await measure(child)
+    if (!children.length) { sizes.set(id, { ...taskNodeSize }); return }
+    const bounds = await group(children)
+    sizes.set(id, { width: Math.max(taskNodeSize.width, bounds.width + 48), height: Math.max(taskNodeSize.height, bounds.height + 96) })
   }
-  const roots = orderSiblings(tree.nodes.filter(node => !parent.has(node.docId)).map(node => node.docId)).map(id => build(id))
+  for (const id of roots) await measure(id)
+  await group(roots)
   const positions = new Map<string, Point>()
-  function place(item: Item, x: number, y: number) {
-    positions.set(item.id, { x, y })
-    let offset = x + 24
-    for (const child of item.children) { place(child, offset, y + 72); offset += child.width + 34 }
+  function place(id: string, offset: Point) {
+    const point = local.get(id)!
+    const absolute = { x: point.x + offset.x, y: point.y + offset.y }
+    positions.set(id, absolute)
+    for (const child of visibleChildren(id)) place(child, { x: absolute.x + 24, y: absolute.y + 72 })
+    // Move hidden descendants with their collapsed ancestor, retaining their
+    // previous internal positions for a subsequent expand.
+    if (tree.collapsed?.includes(id)) {
+      const old = projection.boxes.get(id)!
+      const dx = absolute.x - old.x, dy = absolute.y - old.y
+      function moveHidden(parentId: string) {
+        for (const child of projection.children.get(parentId) ?? []) {
+          const previous = projection.positions.get(child)!
+          positions.set(child, { x: previous.x + dx, y: previous.y + dy })
+          moveHidden(child)
+        }
+      }
+      moveHidden(id)
+    }
   }
-  let x = 0
-  for (const root of roots) { place(root, x, 0); x += root.width + 76 }
-  // Do not use routes from a flat graph for nested endpoints.
+  for (const id of roots) place(id, { x: 0, y: 0 })
   return { positions, routes: {} as Record<string, Point[]> }
 }
 

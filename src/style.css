@@ -386,7 +386,8 @@
 .tt-composite-title { min-width: 0; }
 .tt-composite-title strong, .tt-composite-title small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tt-composite-title small { color: var(--tt-muted); font-size: 11px; }
-.tt-composite-toggle { border: 0; padding: 4px; background: transparent; color: inherit; cursor: pointer; font-size: 16px; }
+.tt-composite-toggle { flex: 0 0 36px; width: 36px; height: 36px; display: grid; place-items: center; border: 1px solid var(--b3-border-color); border-radius: 8px; padding: 0; background: var(--b3-theme-surface); color: inherit; cursor: pointer; font-size: 18px; line-height: 1; }
+.tt-composite-toggle:hover, .tt-composite-toggle:focus-visible { background: var(--b3-list-hover); outline: 2px solid var(--b3-theme-primary); outline-offset: 1px; }
 .tt-composite .vue-flow__handle { width: 10px; height: 10px; border: 2px solid var(--b3-theme-background); background: var(--tt-muted); }
 .tt-composite[data-focus="quiet"] { opacity: .45; }
 .tt-proxy-edge-label { position: absolute; pointer-events: auto; padding: 2px 5px; border-radius: 4px; background: var(--b3-theme-background); color: var(--tt-muted); font-size: 10px; }
