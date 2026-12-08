@@ -20,6 +20,7 @@ export function createWorkspace(storage: Persistence) {
   })
   let queue: Promise<unknown> = Promise.resolve()
   let refreshPending: Promise<void> | undefined
+  let refreshAgain = false
 
   function serialize<T>(operation: () => Promise<T>) {
     const result = queue.then(() => navigator.locks
@@ -50,7 +51,16 @@ export function createWorkspace(storage: Persistence) {
   }
 
   function refresh() {
-    refreshPending ??= serialize(load).catch(error => {
+    if (refreshPending) {
+      refreshAgain = true
+      return refreshPending
+    }
+    refreshPending = serialize(async () => {
+      do {
+        refreshAgain = false
+        await load()
+      } while (refreshAgain)
+    }).catch(error => {
       state.error = error instanceof Error ? error.message : String(error)
     }).finally(() => { refreshPending = undefined })
     return refreshPending

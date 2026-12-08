@@ -1,3 +1,4 @@
+import { classifyDocuments } from './document-validity'
 import type { TaskDocument } from './graph'
 
 const statusKey = 'custom-tasktree-status'
@@ -44,7 +45,8 @@ async function queryDocuments(query: string, legacy = false): Promise<IndexedDoc
   const status = legacy ? `(SELECT a.value FROM attributes a WHERE a.block_id = b.id AND a.name = '${statusKey}' LIMIT 1)` : 'NULL'
   const stmt = `SELECT b.id, b.content, b.hpath, b.box, b.path, ${status} AS task_status FROM blocks b WHERE b.type = 'd' AND ${query}`
   const rows = await request<DocumentRow[] | null>('query/sql', { stmt })
-  return (rows ?? []).map(row => ({
+  if (!Array.isArray(rows)) throw new Error('思源文档查询结果不完整。')
+  return rows.map(row => ({
     id: row.id,
     title: row.content || '无标题文档',
     path: row.hpath,
@@ -70,6 +72,31 @@ export async function readDocuments(ids: string[], legacy = false) {
     pages.push(queryDocuments(`b.id IN (${unique.slice(start, start + 250).map(quote).join(',')}) LIMIT 250`, legacy))
   }
   return (await Promise.all(pages)).flat()
+}
+
+// Flush pending index operations before inspecting an ID batch. The aggregate
+// returns exactly one row, independent of SiYuan's configurable search limit.
+export async function documentValidity(ids: string[]) {
+  return classifyDocuments(ids, {
+    async prepare() {
+      await request('sqlite/flushTransaction', {})
+      const result = await request<{ notebooks: { closed: boolean; encrypted: boolean }[] }>('notebook/lsNotebooks', {})
+      if (!Array.isArray(result?.notebooks) || result.notebooks.some(book => typeof book.closed !== 'boolean' || typeof book.encrypted !== 'boolean')) {
+        throw new Error('笔记本列表不完整。')
+      }
+      // General SQL does not cover closed or encrypted notebooks completely.
+      return result.notebooks.length > 0 && !result.notebooks.some(book => book.closed || book.encrypted)
+    },
+    async query(batch) {
+      const stmt = `SELECT COUNT(*) AS count, group_concat(id) AS ids FROM blocks WHERE type = 'd' AND id IN (${batch.map(quote).join(',')}) LIMIT 1`
+      const result = await request<{ count: number; ids: string | null }[]>('query/sql', { stmt, mode: 'readonly' })
+      if (!Array.isArray(result) || result.length !== 1 || !Number.isInteger(result[0]?.count) ||
+          (result[0].ids !== null && typeof result[0].ids !== 'string')) throw new Error('思源文档校验结果不完整。')
+      const found = result[0].ids ? result[0].ids.split(',') : []
+      if (found.length !== result[0].count) throw new Error('思源文档校验结果不完整。')
+      return found
+    },
+  })
 }
 
 export async function readTreeDocuments(rootIds: string[], legacy = false) {

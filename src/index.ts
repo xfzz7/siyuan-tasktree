@@ -59,6 +59,7 @@ export default class TaskTreePlugin extends Plugin {
     this.addTopBar({ id: 'tasktree', icon, title: 'TaskTree 任务树', position: 'right', callback: () => this.openTree() })
     this.eventBus.on('open-menu-doctree', this.onDocTree)
     this.eventBus.on('click-editortitleicon', this.onEditorTitle)
+    this.eventBus.on('ws-main', this.onKernelEvent)
   }
 
   onLayoutReady() {
@@ -80,10 +81,17 @@ export default class TaskTreePlugin extends Plugin {
     window.clearInterval(this.timer)
     this.eventBus.off('open-menu-doctree', this.onDocTree)
     this.eventBus.off('click-editortitleicon', this.onEditorTitle)
+    this.eventBus.off('ws-main', this.onKernelEvent)
     for (const element of this.mounts.keys()) this.unmount(element)
   }
 
   private refresh = () => { void this.model?.refresh() }
+
+  // removeDoc is a hint, not evidence: refresh checks all tracked documents
+  // because the event does not promise a complete descendant ID list.
+  private onKernelEvent = ({ detail }: CustomEvent<IEventBusMap['ws-main']>) => {
+    if (detail.cmd === 'removeDoc' && detail.code === 0) this.refresh()
+  }
 
   private openTree = (treeId = '', docId = '') => {
     if (treeId || docId) Object.assign(this.selection, { treeId, docId, revision: this.selection.revision + 1 })

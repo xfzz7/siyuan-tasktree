@@ -5,7 +5,8 @@ import type { Schema } from './av-schema'
 import { formatDashboard, simplifyTaskMembershipView } from './av-dashboard'
 import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
-import { jsonFile, pluginStorage, readDirectory, readDocuments, readTreeDocuments, request } from './siyuan'
+import { documentValidity, jsonFile, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
+import { pruneDeletedDocuments } from './deleted-documents'
 import { rememberedUnderRoot } from './recovery-membership'
 
 type Origin = keyof typeof sourceOptions
@@ -194,6 +195,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     const doc = docs.get(id)
     let row = taskRows.get(id)
     if (!row) {
+      if (!doc) continue
       row = insert(schema.tasks, nodeID(), doc, doc ? undefined : title)
       taskRows.set(id, row)
     } else if (!row.cells.get(current.taskPrimary)?.block?.id && doc) {
@@ -306,28 +308,33 @@ function recoveryData(schema: Schema, current: ReturnType<typeof readWorkspace>,
   }
 }
 
-async function restoreMissingRows(schema: Schema, data: Awaited<ReturnType<typeof snapshot>>, recovery: Recovery) {
-  const taskRows = rows(data.tasks)
-  const treeRows = rows(data.trees)
-  const edgeRows = rows(data.edges)
+// Restore only rows for documents that the current index positively identifies.
+export async function restoreMissingRows(schema: Schema, data: Awaited<ReturnType<typeof snapshot>>, recovery: Recovery) {
+  const taskRows = rows(data.tasks), treeRows = rows(data.trees), edgeRows = rows(data.edges)
   const missing = recovery.tasks.filter(task => !taskRows.has(task.id))
   if (!missing.length) return false
-  const stillExists = new Set((await readDocuments(missing.map(task => task.docID))).map(doc => doc.id))
+  const validity = await documentValidity(missing.map(task => task.docID))
+  if ([...validity.values()].some(state => state === 'unknown')) throw new Error('无法确认备份任务文档状态，请稍后刷新。')
   const backups = new Map(recovery.edges.map(edge => [edge.id, edge]))
   const roots = recovery.tasks.filter(task => task.treeItems.some(id => treeRows.has(id))).map(task => task.docID)
-  const restorable = missing.filter(task => !stillExists.has(task.docID) &&
-    (task.treeItems.some(id => treeRows.has(id)) || task.effectiveItems?.some(id => treeRows.has(id)) || rememberedUnderRoot(task.ancestors, roots) || [...edgeRows.values()].some(row => {
-      const backup = backups.get(row.id)
-      return relation(row, schema.edges.tree).length === 1 &&
-        ((backup?.source === task.id && !relation(row, schema.edges.source).length) ||
-         (backup?.target === task.id && !relation(row, schema.edges.target).length))
-    })))
-  if (!restorable.length) return false
+  const candidates = missing.filter(task => validity.get(task.docID) === 'exists' &&
+    (task.treeItems.some(id => treeRows.has(id)) || task.effectiveItems?.some(id => treeRows.has(id)) ||
+      rememberedUnderRoot(task.ancestors, roots) || [...edgeRows.values()].some(row => {
+        const backup = backups.get(row.id)
+        return relation(row, schema.edges.tree).length === 1 &&
+          ((backup?.source === task.id && !relation(row, schema.edges.source).length) ||
+           (backup?.target === task.id && !relation(row, schema.edges.target).length))
+      })))
+  if (!candidates.length) return false
+  // A document could have been deleted while the snapshot was being read.
+  const rechecked = await documentValidity(candidates.map(task => task.docID))
+  if ([...rechecked.values()].some(state => state === 'unknown')) throw new Error('无法确认备份任务文档状态，请稍后刷新。')
+  const restorable = candidates.filter(task => rechecked.get(task.docID) === 'exists')
   const restored = new Set(restorable.map(task => task.id))
   const operations: Operation[] = []
   for (const task of restorable) {
     const row = { id: task.id, cells: new Map<string, Cell>() }
-    operations.push(insertRows(schema.tasks, [{ id: task.id, itemID: task.id, isDetached: true, content: task.title }]))
+    operations.push(insertRows(schema.tasks, [{ id: task.docID, itemID: task.id, isDetached: false }]))
     operations.push(updateCell(schema.tasks, row, schema.tasks.document, textCell(task.docID)))
     operations.push(updateCell(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[task.status])))
     const trees = task.treeItems.filter(id => treeRows.has(id))
@@ -339,13 +346,11 @@ async function restoreMissingRows(schema: Schema, data: Awaited<ReturnType<typeo
     const row = edgeRows.get(backup.id)
     if (!row || relation(row, schema.edges.tree).length !== 1) continue
     for (const [key, item] of [[schema.edges.source, backup.source], [schema.edges.target, backup.target]]) {
-      if (restored.has(item) && !relation(row, key).length) {
-        operations.push(updateCell(schema.edges, row, key, relationCell([item])))
-      }
+      if (restored.has(item) && !relation(row, key).length) operations.push(updateCell(schema.edges, row, key, relationCell([item])))
     }
   }
   await transaction(operations)
-  return true
+  return operations.length > 0
 }
 
 export function avWorkspace(plugin: string) {
@@ -502,6 +507,62 @@ export function avWorkspace(plugin: string) {
     await backupFile.save({ version: 1, schema, databases, layouts, recovery } satisfies FullBackup)
   }
 
+  // A failed or incomplete check must abort the whole sync before any deletion.
+  // Closed notebooks are omitted from SiYuan's index, so absence is ambiguous.
+  async function cleanupDeleted(workspace: Workspace, documents: Documents = new Map()) {
+    const ids = new Set<string>([...current.tasks.keys(), ...documents.keys(), ...(recovery?.tasks.map(task => task.docID) ?? [])])
+    for (const tree of workspace.trees) {
+      for (const node of tree.nodes) ids.add(node.docId)
+      for (const id of [...(tree.excluded ?? []), ...(tree.collapsed ?? []), ...Object.keys(tree.childPositions ?? {})]) ids.add(id)
+    }
+    for (const layout of Object.values(layouts)) {
+      for (const id of Object.keys(layout.positions ?? {})) ids.add(id)
+    }
+    const all = [...ids].filter(id => validID.test(id))
+    const validity = await documentValidity(all)
+    // Unknown tasks must remain untouched, including their relationships and
+    // checkpoint data. Abort this sync and retry after the index is available.
+    if ([...validity.values()].some(state => state === 'unknown')) {
+      throw new Error('无法安全确认任务文档状态；请检查思源索引和已关闭或加密的笔记本后刷新。')
+    }
+    const deleted = new Set(all.filter(id => validity.get(id) === 'deleted'))
+    if (!deleted.size) return deleted
+    const rowIDs = new Set([...current.tasks].filter(([id]) => deleted.has(id)).map(([, row]) => row.id))
+    for (const task of recovery?.tasks ?? []) if (deleted.has(task.docID)) rowIDs.add(task.id)
+    const edgeIDs = new Set<string>()
+    for (const row of [...current.edges.values(), ...current.orphanEdges]) {
+      if ([schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => rowIDs.has(id)))) edgeIDs.add(row.id)
+    }
+    for (const edge of recovery?.edges ?? []) if (rowIDs.has(edge.source) || rowIDs.has(edge.target)) edgeIDs.add(edge.id)
+    const existingEdges = rows((await snapshot(schema)).edges)
+    const operations: Operation[] = []
+    const actualEdges = [...edgeIDs].filter(id => existingEdges.has(id))
+    const actualTasks = [...current.tasks].filter(([id]) => deleted.has(id)).map(([, row]) => row.id)
+    if (actualEdges.length) operations.push(removeRows(schema.edges, actualEdges))
+    if (actualTasks.length) operations.push(removeRows(schema.tasks, actualTasks))
+    pruneDeletedDocuments(workspace, deleted)
+    const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length).map(tree => [tree.id, tree.excluded!]))
+    const nextSchema = { ...schema, excluded }
+    if (JSON.stringify(schema.excluded ?? {}) !== JSON.stringify(excluded)) operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
+    await transaction(operations)
+    schema = nextSchema
+    for (const layout of Object.values(layouts)) {
+      for (const id of deleted) {
+        delete layout.positions?.[id]
+        if (layout.childPositions) delete layout.childPositions[id]
+      }
+      layout.collapsed = layout.collapsed?.filter(id => !deleted.has(id))
+      delete layout.layout
+    }
+    await layoutFile.save(layouts)
+    if (recovery) {
+      recovery = { tasks: recovery.tasks.filter(task => !deleted.has(task.docID)), edges: recovery.edges.filter(edge => !rowIDs.has(edge.source) && !rowIDs.has(edge.target)) }
+      await recoveryFile.save(recovery)
+    }
+    current = readWorkspace(schema, await snapshot(schema), layouts)
+    return deleted
+  }
+
   return {
     dashboardID: () => schema?.docID ?? '',
     async load() {
@@ -514,24 +575,12 @@ export function avWorkspace(plugin: string) {
       recovery = (savedRecovery as Recovery | null) ?? undefined
       const restored = recovery && await restoreMissingRows(schema, data, recovery)
       current = readWorkspace(schema, restored ? await snapshot(schema) : data, layouts)
-      // Keep remembered hierarchy for any member when its document is truly unavailable,
-      // including explicit members, so their parent progress remains stable.
-      // A document that still exists elsewhere was moved, and must not leave a ghost.
-      const candidates = (recovery?.tasks ?? []).filter(task => task.ancestors?.length &&
-        current.tasks.has(task.docID) && !current.tasks.get(task.docID)!.cells.get(current.taskPrimary)?.block?.id)
-      const available = new Set((await readDocuments(candidates.map(task => task.docID))).map(doc => doc.id))
-      for (const task of candidates) {
-        if (available.has(task.docID)) continue
-        for (const tree of current.workspace.trees) {
-          const row = current.treeRows.get(tree.id)
-          if (!row || !(task.effectiveItems?.includes(row.id) ||
-            rememberedUnderRoot(task.ancestors, tree.nodes.map(node => node.docId)))) continue
-          ;(tree.missingDocuments ??= []).push({ id: task.docID, title: task.title, path: '', status: task.status, ancestors: task.ancestors })
-        }
-      }
+      await cleanupDeleted(current.workspace)
       return current.workspace
     },
     async sync(workspace: Workspace, docs: Documents, writeSources: boolean) {
+      const deleted = await cleanupDeleted(workspace, docs)
+      for (const id of deleted) docs.delete(id)
       lastDocuments = docs
       const { operations, statuses, statusChanges } = planUpdates(schema, current, workspace, docs, writeSources, false)
       let nextSchema = schema
@@ -558,6 +607,12 @@ export function avWorkspace(plugin: string) {
         const overrides = workspace.trees.flatMap(tree => Object.entries(tree.childKinds ?? {}).map(([pair, kind]) => ({ tree: tree.id, pair, kind })))
         await aggregateReportFile.save({ version: 1, statusChanges, overrides })
         if (overrides.length) await request('notification/pushMsg', { msg: 'TaskTree 保留了旧父子依赖覆盖；它们可能与新的组成规则冲突，请检查迁移报告。', timeout: 10000 }).catch(() => undefined)
+      }
+      // Backups and migration reports can take time. Do not commit a plan
+      // based on documents deleted while those asynchronous writes ran.
+      const beforeWrite = await documentValidity([...docs.keys()])
+      if ([...beforeWrite.values()].some(state => state !== 'exists')) {
+        throw new Error('任务文档在同步期间发生变化，请刷新后重试。')
       }
       await transaction(operations)
       schema = nextSchema
