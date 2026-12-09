@@ -61,6 +61,15 @@ let legacyReads=0;const checkedFetch=globalThis.fetch
 globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree')) legacyReads++;return checkedFetch(url,opts)}
 try { await next.avWorkspace('siyuan-tasktree').load(); assert.equal(legacyReads,0,'completed migration must not read plugin storage') }
 finally { globalThis.fetch=checkedFetch }
+const originalDashboard=restarted.dashboardID()
+const [dashboardRow]=await api('query/sql',{stmt:`SELECT box,path FROM blocks WHERE id='${originalDashboard}'`})
+await api('filetree/renameDoc',{notebook:dashboardRow.box,path:dashboardRow.path,title:'Renamed test dashboard'})
+const destination=(await api('notebook/createNotebook',{name:'Moved test dashboard'})).notebook.id
+await api('filetree/moveDocsByID',{fromIDs:[originalDashboard],toID:destination})
+await api('sqlite/flushTransaction')
+const moved=next.avWorkspace('siyuan-tasktree');const movedData=await moved.load()
+assert.equal(moved.dashboardID(),originalDashboard,'moving or renaming must not create a new workspace')
+assert.equal(movedData.trees.length,2)
 // Destructive checks below run only after the disposable-workspace guard above.
 const dashboard=restarted.dashboardID()
 const attrs=await api('attr/getBlockAttrs',{id:dashboard})
