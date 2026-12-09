@@ -67,3 +67,30 @@ test('default collapse follows composition and opens the root and first level', 
   await model.setAllCollapsed('tree', true)
   deepStrictEqual(new Set(model.state.workspace.trees[0].collapsed), new Set(['root', 'child']))
 })
+
+test('business refresh preserves the current canvas position and viewport', async () => {
+  const docId = '20261209000000-abcdefg'
+  const storage = {
+    async load() { return { version: 1, trees: [{ id: 'tree', name: 'Tree', nodes: [{ docId, title: 'Task', x: 0, y: 0 }], edges: [] }] } },
+    async sync() {}, async setStatus() {}, dashboardID() { return '' },
+  }
+  const fetch0 = globalThis.fetch
+  globalThis.fetch = (async (_url: string, options?: RequestInit) => {
+    const { stmt } = JSON.parse(String(options?.body)) as { stmt: string }
+    const data = stmt.includes('b.id IN') ? [{ id: docId, content: 'Task', hpath: '/Task', box: 'book', path: `/${docId}.sy`, task_status: null }] : []
+    return new Response(JSON.stringify({ code: 0, data }), { headers: { 'Content-Type': 'application/json' } })
+  }) as typeof fetch
+  try {
+    const model = createWorkspace(storage)
+    await model.refresh()
+    await model.moveNode('tree', docId, { x: 120, y: 240 })
+    await model.setCollapsed('tree', docId, true)
+    model.setViewport('tree', { x: 2, y: 3, zoom: 0.8 })
+    await model.refresh()
+    const tree = model.state.workspace.trees[0]
+    strictEqual(tree.nodes[0].x, 120)
+    strictEqual(tree.nodes[0].y, 240)
+    deepStrictEqual(tree.collapsed, [docId])
+    deepStrictEqual(tree.viewport, { x: 2, y: 3, zoom: 0.8 })
+  } finally { globalThis.fetch = fetch0 }
+})
