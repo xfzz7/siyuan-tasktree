@@ -15,7 +15,7 @@ if (!['v1.0.0', 'v1.0.1', 'v1.0.2'].includes(revision)) throw Error('Unsupported
 const archive = execFileSync('git', ['archive', revision], { cwd: repo, maxBuffer: 30 * 1024 * 1024 })
 execFileSync('tar', ['-x', '-C', legacy], { input: archive })
 await symlink(resolve(repo, 'node_modules'), join(legacy, 'node_modules'))
-for(const [name,dir] of [['old',legacy],['new',repo]]) await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts'; export {readTreeDocuments} from './src/siyuan.ts'; export {rows} from './src/av.ts';",resolveDir:dir},outfile:join(root, `${name}.mjs`),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
+for(const [name,dir] of [['old',legacy],['new',repo]]) await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts'; export {readTreeDocuments} from './src/siyuan.ts'; export {rows,updateCell,relationCell} from './src/av.ts';",resolveDir:dir},outfile:join(root, `${name}.mjs`),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
 const old=await import(pathToFileURL(join(root, 'old.mjs')).href), next=await import(pathToFileURL(join(root, 'new.mjs')).href)
 const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,target.origin),opts)
 async function api(path,data={}){for(let i=0;i<60;i++){const result=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(result.code===0)return result.data;if(result.data?.reason!=='indexUnavailable')throw Error(path+': '+JSON.stringify(result));await new Promise(r=>setTimeout(r,200))}throw Error('index unavailable')}
@@ -30,6 +30,11 @@ let docs;for(let i=0;i<40;i++){docs=await old.readTreeDocuments([doc,kept,remove
 assert.equal(docs.size,3);initial.trees.push({id:'20261209000000-abcdefg',name:'Test',nodes:[{docId:doc,title:'task',x:1,y:2},{docId:kept,title:'keep',x:3,y:4},{docId:removed,title:'removed',x:5,y:6}],edges:[{source:doc,target:kept,kind:'soft'}]});await ws.sync(initial,docs,true)
 initial.trees.push({id:'20261209000001-abcdefg',name:'Second tree',nodes:[{docId:doc,title:'task',x:0,y:0}],edges:[]});await ws.sync(initial,docs,true)
 await ws.setStatus(doc, 'done')
+const oldSchema=JSON.parse((await api('attr/getBlockAttrs',{id:ws.dashboardID()}))['custom-tasktree-databases'])
+const oldEdges=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID:oldSchema.edges.blockID})).av
+const originalView=oldEdges.views.find(view=>view.table), originalColumn=originalView.table.columns[0].id
+await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'setAttrViewColsWidth',...oldSchema.edges,viewID:originalView.id,data:{[originalColumn]:'333px'}}]}]})
+const configuredView=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID:oldSchema.edges.blockID})).av.views.find(view=>view.id===originalView.id)
 let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'});assert.ok(entries.length>0)
 if (process.env.TASKTREE_TEST_UNKNOWN_LAYOUT === '1') {
   const path='/data/storage/petal/siyuan-tasktree/layout.json'
@@ -38,7 +43,21 @@ if (process.env.TASKTREE_TEST_UNKNOWN_LAYOUT === '1') {
   const form=new FormData();form.set('path',path);form.set('isDir','false');form.set('file',new Blob([JSON.stringify(layout)],{type:'application/json'}),'layout.json')
   const written=await (await fetch('/api/file/putFile',{method:'POST',body:form})).json();assert.equal(written.code,0)
 }
-const newer=next.avWorkspace('siyuan-tasktree');let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
+const newer=next.avWorkspace('siyuan-tasktree')
+if(process.env.TASKTREE_TEST_FAIL_FIELD==='1') {
+ const fetchBeforeFailure=globalThis.fetch;let adds=0
+ globalThis.fetch=(url,opts)=>String(url).includes('/api/av/addAttributeViewKey') && ++adds===2
+  ? Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated field failure'}),{headers:{'Content-Type':'application/json'}}))
+  : fetchBeforeFailure(url,opts)
+ try { await assert.rejects(newer.load(),/simulated field failure/) } finally { globalThis.fetch=fetchBeforeFailure }
+}
+let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
+const schemaAfterUpgrade=JSON.parse((await api('attr/getBlockAttrs',{id:newer.dashboardID()}))['custom-tasktree-databases'])
+assert.ok(schemaAfterUpgrade.edgeDocuments?.source && schemaAfterUpgrade.edgeDocuments?.target)
+const migratedEdges=(await api('av/getAttributeView',{id:schemaAfterUpgrade.edges.avID,blockID:schemaAfterUpgrade.edges.blockID})).av
+for(const id of Object.values(schemaAfterUpgrade.edgeDocuments)) assert.equal(migratedEdges.keyValues.filter(field=>field.key.id===id).length,1,'partial migration must not duplicate fields')
+const migratedView=migratedEdges.views.find(view=>view.id===originalView.id)
+assert.equal(migratedView.table.columns.find(column=>column.id===originalColumn).width,configuredView.table.columns.find(column=>column.id===originalColumn).width,'existing view column width must survive field migration')
 assert.ok(loaded.trees[0].edges.some(edge=>edge.source===doc && edge.target===kept && edge.kind==='soft'))
 await newer.sync(loaded,docs,false);assert.equal(docs.get(doc).status,'done')
 const liveFetch=globalThis.fetch;let dangerousWrites=0
@@ -58,6 +77,7 @@ const restarted=next.avWorkspace('siyuan-tasktree');loaded=await restarted.load(
 entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);assert.equal(entries?.length??0,0)
 const restartAttrs=await api('attr/getBlockAttrs',{id:restarted.dashboardID()})
 assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,1)
+assert.deepEqual(JSON.parse(restartAttrs['custom-tasktree-databases']).edgeDocuments,schemaAfterUpgrade.edgeDocuments,'retries must reuse native field IDs')
 let legacyReads=0;const checkedFetch=globalThis.fetch
 globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree')) legacyReads++;return checkedFetch(url,opts)}
 try { await next.avWorkspace('siyuan-tasktree').load(); assert.equal(legacyReads,0,'completed migration must not read plugin storage') }
@@ -81,14 +101,24 @@ await api('filetree/removeDoc',{notebook:duplicateRow.box,path:duplicateRow.path
 await api('sqlite/flushTransaction')
 const secondTree=movedData.trees.find(tree=>tree.id==='20261209000001-abcdefg')
 secondTree.nodes.push({docId:kept,title:'keep',x:0,y:0});secondTree.edges.push({source:doc,target:kept,kind:'soft'})
-const liveDocs=await next.readTreeDocuments([doc,kept]);await moved.sync(movedData,liveDocs,true)
+if(process.env.TASKTREE_TEST_REBIND==='1') secondTree.nodes.push({docId:removed,title:'removed',x:0,y:0})
+const liveDocs=await next.readTreeDocuments([doc,kept,removed]);await moved.sync(movedData,liveDocs,true)
+if(process.env.TASKTREE_TEST_REBIND==='1') {
+ const attrs=await api('attr/getBlockAttrs',{id:originalDashboard}),schema=JSON.parse(attrs['custom-tasktree-databases'])
+ const {av:tasks}=await api('av/getAttributeView',{id:schema.tasks.avID,blockID:schema.tasks.blockID})
+ const primary=tasks.keyValues.find(field=>field.key.type==='block').key.id
+ const target=[...next.rows(tasks).values()].find(row=>row.cells.get(primary)?.block?.id===removed)
+ const {av:edges}=await api('av/getAttributeView',{id:schema.edges.avID,blockID:schema.edges.blockID})
+ const edge=[...next.rows(edges).values()][0];assert.ok(target && edge)
+ await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[next.updateCell(schema.edges,edge,schema.edges.target,next.relationCell([target.id]))]}]})
+}
 const observer=process.env.TASKTREE_TEST_DELETE_OFFLINE==='1' ? next.avWorkspace('siyuan-tasktree') : moved
 const [deletedRow]=await api('query/sql',{stmt:`SELECT box,path FROM blocks WHERE id='${doc}'`})
 await api('filetree/removeDoc',{notebook:deletedRow.box,path:deletedRow.path});await api('sqlite/flushTransaction')
 await observer.load()
 const movedAttrs=await api('attr/getBlockAttrs',{id:originalDashboard}),movedSchema=JSON.parse(movedAttrs['custom-tasktree-databases'])
 const {av:edgeDB}=await api('av/getAttributeView',{id:movedSchema.edges.avID,blockID:movedSchema.edges.blockID})
-assert.equal(next.rows(edgeDB).size,process.env.TASKTREE_TEST_DELETE_OFFLINE==='1'?1:0,'ambiguous offline relations are retained; confirmed in-session deletion is cleaned')
+assert.equal(next.rows(edgeDB).size,process.env.TASKTREE_TEST_REBIND==='1'?1:0,'rebound dependencies must be preserved; confirmed deleted endpoints should be cleaned')
 // Destructive checks below run only after the disposable-workspace guard above.
 const dashboard=restarted.dashboardID()
 const attrs=await api('attr/getBlockAttrs',{id:dashboard})

@@ -30,6 +30,12 @@ export function isConfirmedDeletedEdge(oldTree: string[], newTree: string[], old
       (!newEndpoints[index].length && endpoint.some(id => deletedRows.has(id))))
 }
 
+export function isConfirmedOfflineDeletedEdge(ends: { links: string[]; doc: string }[], tasksByRow: Map<string, string>, deleted: Set<string>) {
+  return ends.length === 2 && ends.every(end => validID.test(end.doc) && end.links.length <= 1 &&
+    (end.links.length ? tasksByRow.get(end.links[0]) === end.doc : deleted.has(end.doc))) &&
+    ends.some(end => !end.links.length && deleted.has(end.doc))
+}
+
 function hasConfiguredFields(spec: Schema[typeof databaseRoles[number]], database: Awaited<ReturnType<typeof readDatabase>>) {
   return Object.entries(spec).every(([key, id]) => key === 'avID' || key === 'blockID' ||
     database.keyValues.some(field => field?.key?.id === id))
@@ -250,6 +256,11 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       set(schema.edges, row, schema.edges.target, relationCell([taskRows.get(edge.target)!.id]))
       set(schema.edges, row, schema.edges.origin, selectCell(sourceOptions[edge.origin]))
     }
+    if (schema.edgeDocuments) {
+      for (const [field, docID] of [[schema.edgeDocuments.source, edge.source], [schema.edgeDocuments.target, edge.target]]) {
+        if (text(row, field) !== docID) set(schema.edges, row, field, textCell(docID))
+      }
+    }
     if ((writeSources || edge.origin === 'generated') && option(row, schema.edges.kind) !== kindOptions[edge.kind].name) {
       set(schema.edges, row, schema.edges.kind, selectCell(kindOptions[edge.kind]))
     }
@@ -288,6 +299,55 @@ export function avWorkspace(plugin: string) {
   let legacyReported = false
   let initializeRequested = false
   let orphanReported = false
+
+  async function ensureEdgeDocumentFields() {
+    // Persist IDs before creating fields so interruption can retry the same IDs.
+    if (!schema.edgeDocuments) {
+      schema = { ...schema, edgeDocuments: { source: nodeID(), target: nodeID() } }
+      await saveSchema(schema)
+      schema = await readSchema(schema.docID)
+    }
+    const fields = schema.edgeDocuments!
+    let data = await snapshot(schema)
+    for (const [id, name] of [[fields.source, '前置文档 ID（TaskTree）'], [fields.target, '后续文档 ID（TaskTree）']]) {
+      const existing = data.edges.keyValues.find(field => field.key.id === id)
+      if (existing && existing.key.type !== 'text') throw new Error(`TaskTree 依赖字段「${name}」类型不正确。`)
+      if (!existing) {
+        if (data.edges.keyValues.some(field => field.key.name === name)) throw new Error(`存在同名字段「${name}」，请先重命名后重试。`)
+        const previousKeyID = data.edges.keyValues.at(-1)?.key.id
+        await request('av/addAttributeViewKey', { avID: schema.edges.avID, blockID: schema.edges.blockID,
+          keyID: id, keyName: name, keyType: 'text', keyIcon: '', previousKeyID })
+        data = await snapshot(schema)
+        if (!data.edges.keyValues.some(field => field.key.id === id && field.key.type === 'text')) throw new Error('TaskTree 依赖字段创建回读失败。')
+      }
+    }
+    const taskIDs = new Map([...rows(data.tasks).values()].map(row => {
+      const block = row.cells.get(primary(data.tasks).key.id)?.block
+      return [row.id, block?.id || text(row, schema.tasks.document)]
+    }))
+    const operations: Operation[] = []
+    const expected: { row: string; key: string; doc: string }[] = []
+    for (const row of rows(data.edges).values()) {
+      // Never refresh identity on a partial relation: the remaining endpoint
+      // may have been rebound while the plugin was offline.
+      if (relation(row, schema.edges.source).length !== 1 || relation(row, schema.edges.target).length !== 1) continue
+      for (const [relationKey, textKey] of [[schema.edges.source, fields.source], [schema.edges.target, fields.target]]) {
+        const ids = relation(row, relationKey)
+        const doc = ids.length === 1 ? taskIDs.get(ids[0]) : undefined
+        if (doc && validID.test(doc) && text(row, textKey) !== doc) {
+          operations.push(updateCell(schema.edges, row, textKey, textCell(doc)))
+          expected.push({ row: row.id, key: textKey, doc })
+        }
+      }
+    }
+    await transaction(operations)
+    if (operations.length) {
+      const checked = rows((await snapshot(schema)).edges)
+      if (expected.some(item => !checked.has(item.row) || text(checked.get(item.row)!, item.key) !== item.doc)) {
+        throw new Error('TaskTree 依赖端点文档 ID 回读失败，请稍后重试。')
+      }
+    }
+  }
 
   async function migrateLegacyFiles() {
     if (schema.nativeStorage === 1 || legacyReported) return
@@ -339,6 +399,7 @@ export function avWorkspace(plugin: string) {
       // A failed or incomplete snapshot is never evidence that the AV should
       // be recreated from a stale backup.
       await snapshot(schema)
+      await ensureEdgeDocumentFields()
       await migrateLegacyFiles()
       await prepareDashboard()
       return
@@ -355,6 +416,7 @@ export function avWorkspace(plugin: string) {
       throw new Error('数据库初始化状态不完整或暂时不可读；已停止写入，请检查思源同步后重试。')
     }
     await installSchema(schema)
+    await ensureEdgeDocumentFields()
     const legacy = parseWorkspace(await legacyFile.load())
     current = readWorkspace(schema, await snapshot(schema), {})
     if (legacy.trees.length) {
@@ -407,6 +469,12 @@ export function avWorkspace(plugin: string) {
 
   async function cleanupDeleted(workspace: Workspace, documents: Documents = new Map(), previous?: ReturnType<typeof readWorkspace>) {
     const ids = new Set<string>([...current.tasks.keys(), ...documents.keys(), ...(previous?.tasks.keys() ?? [])])
+    if (schema.edgeDocuments) for (const row of current.orphanEdges) {
+      for (const key of [schema.edgeDocuments.source, schema.edgeDocuments.target]) {
+        const id = text(row, key)
+        if (validID.test(id)) ids.add(id)
+      }
+    }
     for (const tree of workspace.trees) {
       for (const node of tree.nodes) ids.add(node.docId)
       for (const id of tree.excluded ?? []) ids.add(id)
@@ -423,6 +491,17 @@ export function avWorkspace(plugin: string) {
     const edgeIDs = [...current.edges.values(), ...current.orphanEdges]
       .filter(row => [schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => rowIDs.has(id))))
       .map(row => row.id)
+    if (schema.edgeDocuments) {
+      const tasksByRow = new Map([...current.tasks].map(([id, row]) => [row.id, id]))
+      const treeRows = new Set([...current.treeRows.values()].map(row => row.id))
+      for (const row of current.orphanEdges) {
+        const trees = relation(row, schema.edges.tree)
+        if (trees.length !== 1 || !treeRows.has(trees[0])) continue
+        const ends = [[schema.edges.source, schema.edgeDocuments.source], [schema.edges.target, schema.edgeDocuments.target]]
+          .map(([relationKey, textKey]) => ({ links: relation(row, relationKey), doc: text(row, textKey) }))
+        if (isConfirmedOfflineDeletedEdge(ends, tasksByRow, deleted)) edgeIDs.push(row.id)
+      }
+    }
     if (previous) {
       const previousRows = new Map([...previous.edges.values(), ...previous.orphanEdges].map(row => [row.id, row]))
       for (const row of current.orphanEdges) {
