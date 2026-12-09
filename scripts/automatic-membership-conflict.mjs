@@ -1,0 +1,23 @@
+import {build} from 'esbuild'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {pathToFileURL} from 'node:url'
+if(process.env.TASKTREE_NATIVE_TEST!=='1'||!process.env.TASKTREE_TEST_ORIGIN) throw Error('Requires an empty disposable local instance')
+const target=new URL(process.env.TASKTREE_TEST_ORIGIN);if(!['127.0.0.1','localhost','[::1]'].includes(target.hostname)) throw Error('Only a local instance is supported')
+const temp=await mkdtemp(join(tmpdir(),'tasktree-conflict-'))
+await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts';export {readTreeDocuments} from './src/siyuan.ts';export {rows} from './src/av.ts'",resolveDir:process.cwd()},outfile:join(temp,'bundle.mjs'),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
+const {avWorkspace,readTreeDocuments,rows}=await import(pathToFileURL(join(temp,'bundle.mjs')).href)
+const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,target.origin),opts)
+async function api(path,data={}) {for(let i=0;i<50;i++){const r=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(r.code===0)return r.data;if(r.data?.reason!=='indexUnavailable')throw Error(JSON.stringify(r));await new Promise(r=>setTimeout(r,200))}throw Error('not indexed')}
+if((await api('notebook/lsNotebooks')).notebooks.length!==0) throw Error('Requires an empty disposable workspace')
+const book=(await api('notebook/createNotebook',{name:'test'})).notebook.id
+const root=await api('filetree/createDocWithMd',{notebook:book,path:'/parent',markdown:'parent'}), child=await api('filetree/createDocWithMd',{notebook:book,path:'/parent/child',markdown:'child'})
+const store=avWorkspace('siyuan-tasktree');store.requestInitialization();const w=await store.load();let docs=await readTreeDocuments([root]); w.trees.push({id:'20261209000000-abcdefg',name:'test',nodes:[{docId:root,title:'parent',x:0,y:0}],edges:[]});await store.sync(w,docs,true)
+const attrs=await api('attr/getBlockAttrs',{id:store.dashboardID()}),schema=JSON.parse(attrs['custom-tasktree-databases'])
+async function getRows(){let {av}=await api('av/getAttributeView',{id:schema.tasks.avID,blockID:schema.tasks.blockID});let prim=av.keyValues.find(x=>x.key.type==='block').key.id;return [...rows(av).values()].map(r=>({id:r.id,doc:r.cells.get(prim)?.block?.id}))}
+let before=await getRows();const row=before.find(x=>x.doc===child);if(!row)throw Error('child was not enrolled: '+JSON.stringify(before))
+await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'removeAttrViewBlock',...schema.tasks,srcIDs:[row.id]}]}]})
+let removed=await getRows();if(removed.some(x=>x.doc===child))throw Error('row not removed')
+const loaded=await store.load();docs=await readTreeDocuments([root]);await store.sync(loaded,docs,false);let after=await getRows()
+console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:after.some(x=>x.doc===child)}));await rm(temp,{recursive:true,force:true})

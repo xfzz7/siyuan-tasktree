@@ -350,27 +350,37 @@ export function avWorkspace(plugin: string) {
     const legacy = parseWorkspace(await legacyFile.load())
     current = readWorkspace(schema, await snapshot(schema), {})
     if (legacy.trees.length) {
-      // An interrupted import may be retried only while every existing source
-      // row is still represented by the legacy input. Never overwrite edits
-      // made to a partially imported native database.
-      for (const tree of current.workspace.trees) {
+      // A partial native import is indistinguishable from a user deleting a
+      // row after interruption. Only an empty database or an exact, completed
+      // import can proceed automatically; never recreate a missing native row.
+      const existingTrees = current.workspace.trees
+      const exact = existingTrees.length === legacy.trees.length && existingTrees.every(tree => {
         const old = legacy.trees.find(item => item.id === tree.id)
-        if (!old || old.name !== tree.name || tree.nodes.some(node => !old.nodes.some(item => item.docId === node.docId)) ||
-          tree.edges.some(edge => !old.edges.some(item => item.source === edge.source && item.target === edge.target && item.kind === edge.kind)) ||
-          Object.entries(tree.childKinds ?? {}).some(([key, kind]) => old.childKinds?.[key] !== kind) || tree.excluded?.length) {
-          throw new Error('发现与旧数据不一致的部分迁移结果；已停止写入并保留旧文件，请检查原生数据库。')
-        }
-      }
+        return !!old && old.name === tree.name && !tree.excluded?.length &&
+          sameSet(tree.nodes.map(node => node.docId), old.nodes.map(node => node.docId)) &&
+          sameSet(tree.edges.map(edge => JSON.stringify(edge)), old.edges.map(edge => JSON.stringify(edge))) &&
+          JSON.stringify(Object.entries(tree.childKinds ?? {}).sort()) === JSON.stringify(Object.entries(old.childKinds ?? {}).sort())
+      })
+      const empty = !existingTrees.length && !current.tasks.size && !current.edges.size && !current.orphanEdges.length
+      if (!empty && !exact) throw new Error('发现无法判定的部分迁移结果；已停止写入并保留旧文件，请检查原生数据库。')
       const docs = await readTreeDocuments(legacy.trees.flatMap(tree => tree.nodes.map(node => node.docId)), true)
       const ids = legacy.trees.flatMap(tree => tree.nodes.map(node => node.docId))
       const validity = await documentValidity(ids)
       if ([...validity.values()].some(state => state !== 'exists')) {
         throw new Error('旧任务树包含无法确认的文档；已保留旧数据，请检查后重试迁移。')
       }
-      const { operations } = planUpdates(schema, current, legacy, docs, true, true)
-      await transaction(operations)
+      if (empty) {
+        const { operations } = planUpdates(schema, current, legacy, docs, true, true)
+        await transaction(operations)
+      }
       const migrated = readWorkspace(schema, await snapshot(schema), {})
-      if (legacy.trees.some(tree => !migrated.treeRows.has(tree.id))) throw new Error('TaskTree 数据库迁移回读失败。')
+      if (legacy.trees.some(tree => {
+        const actual = migrated.workspace.trees.find(item => item.id === tree.id)
+        return !actual || actual.name !== tree.name ||
+          tree.nodes.some(node => !actual.nodes.some(item => item.docId === node.docId)) ||
+          tree.edges.some(edge => !actual.edges.some(item => item.source === edge.source && item.target === edge.target && item.kind === edge.kind)) ||
+          Object.entries(tree.childKinds ?? {}).some(([key, kind]) => actual.childKinds?.[key] !== kind)
+      })) throw new Error('TaskTree 数据库迁移回读失败；旧文件已保留，可检查后重试。')
     }
     const { recovering: _recovering, ...initialized } = schema
     schema = { ...initialized, ready: true }
