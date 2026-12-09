@@ -25,8 +25,9 @@ const ws=old.avWorkspace('siyuan-tasktree'); const initial=await ws.load();asser
 const notebook=(await api('notebook/createNotebook',{name:'test'})).notebook.id
 const doc=await api('filetree/createDocWithMd',{notebook,path:'/task',markdown:'test'})
 const kept=await api('filetree/createDocWithMd',{notebook,path:'/keep',markdown:'keep'})
-let docs;for(let i=0;i<40;i++){docs=await old.readTreeDocuments([doc,kept]);if(docs.size===2)break;await new Promise(r=>setTimeout(r,200))}
-assert.equal(docs.size,2);initial.trees.push({id:'20261209000000-abcdefg',name:'Test',nodes:[{docId:doc,title:'task',x:1,y:2},{docId:kept,title:'keep',x:3,y:4}],edges:[{source:doc,target:kept,kind:'soft'}]});await ws.sync(initial,docs,true)
+const removed=await api('filetree/createDocWithMd',{notebook,path:'/removed',markdown:'removed'})
+let docs;for(let i=0;i<40;i++){docs=await old.readTreeDocuments([doc,kept,removed]);if(docs.size===3)break;await new Promise(r=>setTimeout(r,200))}
+assert.equal(docs.size,3);initial.trees.push({id:'20261209000000-abcdefg',name:'Test',nodes:[{docId:doc,title:'task',x:1,y:2},{docId:kept,title:'keep',x:3,y:4},{docId:removed,title:'removed',x:5,y:6}],edges:[{source:doc,target:kept,kind:'soft'}]});await ws.sync(initial,docs,true)
 initial.trees.push({id:'20261209000001-abcdefg',name:'Second tree',nodes:[{docId:doc,title:'task',x:0,y:0}],edges:[]});await ws.sync(initial,docs,true)
 await ws.setStatus(doc, 'done')
 let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'});assert.ok(entries.length>0)
@@ -48,7 +49,7 @@ globalThis.fetch=(url,opts)=>{
 }
 try { await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /simulated unavailable/); assert.equal(dangerousWrites,0) }
 finally { globalThis.fetch=liveFetch }
-loaded.trees[0].nodes=loaded.trees[0].nodes.filter(node=>node.docId!==doc);loaded.trees[0].edges=[];await newer.sync(loaded,docs,true);loaded=await newer.load();assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept],'old recovery must not restore a removed task')
+loaded.trees[0].nodes=loaded.trees[0].nodes.filter(node=>node.docId!==doc && node.docId!==removed);loaded.trees[0].edges=[];await newer.sync(loaded,docs,true);loaded=await newer.load();assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept],'old recovery must not restore a removed task')
 assert.equal(loaded.trees.find(tree=>tree.id==='20261209000001-abcdefg')?.nodes[0]?.docId,doc,'removing a member from one tree must preserve its other membership')
 entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
 assert.equal(entries.some(item=>item.name==='layout.json'),process.env.TASKTREE_TEST_UNKNOWN_LAYOUT==='1','unknown legacy content must be preserved; known view state can be removed')
