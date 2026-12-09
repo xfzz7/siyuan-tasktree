@@ -130,7 +130,11 @@ export async function findSchema() {
     })
     if (!Array.isArray(records)) throw new Error('TaskTree 工作空间查询结果不完整，请稍后重试。')
     if (records.length > 1) throw new Error('找到多个 TaskTree 数据库文档，请保留实际使用的配置。')
-    if (!records[0]) return undefined
+    if (!records[0]) {
+      if (attempt === 5) return undefined
+      await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
+      continue
+    }
     const id = records[0].block_id
     const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id })
     if (attrs?.[schemaAttr]) return parseSchema(id, attrs[schemaAttr])
