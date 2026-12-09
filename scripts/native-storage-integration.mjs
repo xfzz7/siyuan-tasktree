@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict'
+import { build } from 'esbuild'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, mkdir, symlink, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+if (process.env.TASKTREE_NATIVE_TEST !== '1' || !process.env.TASKTREE_TEST_ORIGIN) throw Error('Requires TASKTREE_NATIVE_TEST=1 and TASKTREE_TEST_ORIGIN for a fresh disposable instance')
+const target = new URL(process.env.TASKTREE_TEST_ORIGIN)
+if (!['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname)) throw Error('Only a local disposable instance is supported')
+const repo = process.cwd(), root = await mkdtemp(join(tmpdir(), 'tasktree-native-test-')), legacy = join(root, 'old')
+await mkdir(legacy)
+const revision = process.env.TASKTREE_TEST_REVISION ?? 'v1.0.2'
+if (!['v1.0.0', 'v1.0.1', 'v1.0.2'].includes(revision)) throw Error('Unsupported published test revision')
+const archive = execFileSync('git', ['archive', revision], { cwd: repo, maxBuffer: 30 * 1024 * 1024 })
+execFileSync('tar', ['-x', '-C', legacy], { input: archive })
+await symlink(resolve(repo, 'node_modules'), join(legacy, 'node_modules'))
+for(const [name,dir] of [['old',legacy],['new',repo]]) await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts'; export {readTreeDocuments} from './src/siyuan.ts';",resolveDir:dir},outfile:join(root, `${name}.mjs`),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
+const old=await import(pathToFileURL(join(root, 'old.mjs')).href), next=await import(pathToFileURL(join(root, 'new.mjs')).href)
+const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,target.origin),opts)
+async function api(path,data={}){for(let i=0;i<60;i++){const result=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(result.code===0)return result.data;if(result.data?.reason!=='indexUnavailable')throw Error(path+': '+JSON.stringify(result));await new Promise(r=>setTimeout(r,200))}throw Error('index unavailable')}
+assert.equal((await api('notebook/lsNotebooks')).notebooks.length, 0, 'requires a fresh instance without notebooks')
+assert.equal((await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]))?.length ?? 0, 0, 'requires empty TaskTree storage')
+const ws=old.avWorkspace('siyuan-tasktree'); const initial=await ws.load();assert.equal(initial.trees.length,0)
+const notebook=(await api('notebook/createNotebook',{name:'test'})).notebook.id
+const doc=await api('filetree/createDocWithMd',{notebook,path:'/task',markdown:'test'})
+const kept=await api('filetree/createDocWithMd',{notebook,path:'/keep',markdown:'keep'})
+let docs;for(let i=0;i<40;i++){docs=await old.readTreeDocuments([doc,kept]);if(docs.size===2)break;await new Promise(r=>setTimeout(r,200))}
+assert.equal(docs.size,2);initial.trees.push({id:'20261209000000-abcdefg',name:'Test',nodes:[{docId:doc,title:'task',x:1,y:2},{docId:kept,title:'keep',x:3,y:4}],edges:[{source:doc,target:kept,kind:'soft'}]});await ws.sync(initial,docs,true)
+initial.trees.push({id:'20261209000001-abcdefg',name:'Second tree',nodes:[{docId:doc,title:'task',x:0,y:0}],edges:[]});await ws.sync(initial,docs,true)
+await ws.setStatus(doc, 'done')
+let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'});assert.ok(entries.length>0)
+if (process.env.TASKTREE_TEST_UNKNOWN_LAYOUT === '1') {
+  const path='/data/storage/petal/siyuan-tasktree/layout.json'
+  const response=await fetch('/api/file/getFile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})})
+  const layout=await response.json();layout[initial.trees[0].id].unknownBusinessData='retain'
+  const form=new FormData();form.set('path',path);form.set('isDir','false');form.set('file',new Blob([JSON.stringify(layout)],{type:'application/json'}),'layout.json')
+  const written=await (await fetch('/api/file/putFile',{method:'POST',body:form})).json();assert.equal(written.code,0)
+}
+const newer=next.avWorkspace('siyuan-tasktree');let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
+assert.ok(loaded.trees[0].edges.some(edge=>edge.source===doc && edge.target===kept && edge.kind==='soft'))
+await newer.sync(loaded,docs,false);assert.equal(docs.get(doc).status,'done')
+const liveFetch=globalThis.fetch;let dangerousWrites=0
+globalThis.fetch=(url,opts)=>{
+  if (String(url).includes('/api/av/getAttributeView')) return Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated unavailable'}),{headers:{'Content-Type':'application/json'}}))
+  if (/\/api\/(transactions|file\/putFile|attr\/setBlockAttrs)/.test(String(url))) dangerousWrites++
+  return liveFetch(url,opts)
+}
+try { await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /simulated unavailable/); assert.equal(dangerousWrites,0) }
+finally { globalThis.fetch=liveFetch }
+loaded.trees[0].nodes=loaded.trees[0].nodes.filter(node=>node.docId!==doc);loaded.trees[0].edges=[];await newer.sync(loaded,docs,true);loaded=await newer.load();assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept],'old recovery must not restore a removed task')
+assert.equal(loaded.trees.find(tree=>tree.id==='20261209000001-abcdefg')?.nodes[0]?.docId,doc,'removing a member from one tree must preserve its other membership')
+entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
+assert.equal(entries.some(item=>item.name==='layout.json'),process.env.TASKTREE_TEST_UNKNOWN_LAYOUT==='1','unknown legacy content must be preserved; known view state can be removed')
+for(const item of entries) if(!item.isDir)await api('file/removeFile',{path:'/data/storage/petal/siyuan-tasktree/'+item.name})
+const restarted=next.avWorkspace('siyuan-tasktree');loaded=await restarted.load();assert.equal(loaded.trees.length,2);assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept]);assert.equal(loaded.trees[1].nodes[0].docId,doc)
+entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);assert.equal(entries?.length??0,0)
+const restartAttrs=await api('attr/getBlockAttrs',{id:restarted.dashboardID()})
+assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,1)
+let legacyReads=0;const checkedFetch=globalThis.fetch
+globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree')) legacyReads++;return checkedFetch(url,opts)}
+try { await next.avWorkspace('siyuan-tasktree').load(); assert.equal(legacyReads,0,'completed migration must not read plugin storage') }
+finally { globalThis.fetch=checkedFetch }
+// Destructive checks below run only after the disposable-workspace guard above.
+const dashboard=restarted.dashboardID()
+const attrs=await api('attr/getBlockAttrs',{id:dashboard})
+const schema=JSON.parse(attrs['custom-tasktree-databases'])
+schema.ready=false
+await api('attr/setBlockAttrs',{id:dashboard,attrs:{'custom-tasktree-databases':JSON.stringify(schema)}})
+const missingPath=`/data/storage/av/${schema.tasks.avID}.json`
+await api('file/removeFile',{path:missingPath})
+await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /初始化状态不完整/)
+const missingResponse=await fetch('/api/file/getFile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:missingPath})})
+assert.notEqual(missingResponse.status,200,'a missing AV must not be recreated')
+await rm(root, { recursive: true, force: true })
+console.log(`PASS: real kernel ${revision} upgrade, stale recovery deletion, cleared storage reload, incomplete AV initialization`)

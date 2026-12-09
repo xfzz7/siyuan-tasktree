@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
-import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
+import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { layoutGraph } from './layout'
 
@@ -9,6 +9,7 @@ export interface Persistence {
   sync(workspace: Workspace, documents: Map<string, TaskDocument>, writeSources: boolean): Promise<void>
   setStatus(id: string, status: TaskStatus): Promise<void>
   dashboardID(): string
+  requestInitialization?(): void
 }
 
 export function createWorkspace(storage: Persistence) {
@@ -21,6 +22,38 @@ export function createWorkspace(storage: Persistence) {
   let queue: Promise<unknown> = Promise.resolve()
   let refreshPending: Promise<void> | undefined
   let refreshAgain = false
+  const views = new Map<string, Pick<TaskTree, 'viewport' | 'collapsed' | 'childPositions' | 'layout'> & { positions: Record<string, Point> }>()
+  const initializedViews = new Set<string>()
+
+  function applyViews(workspace: Workspace) {
+    for (const tree of workspace.trees) {
+      const view = views.get(tree.id)
+      // Saved layouts from older versions are deliberately ignored.
+      tree.viewport = view?.viewport
+      tree.collapsed = view?.collapsed
+      tree.childPositions = view?.childPositions
+      tree.layout = view?.layout
+      for (const node of tree.nodes) {
+        const position = view?.positions[node.docId]
+        if (position) Object.assign(node, position)
+      }
+    }
+    return workspace
+  }
+
+  function captureView(tree: TaskTree) {
+    for (const node of tree.nodes) if (node.automatic) {
+      (tree.childPositions ??= {})[node.docId] = { x: node.x, y: node.y }
+    }
+    views.set(tree.id, { viewport: tree.viewport, collapsed: tree.collapsed, childPositions: tree.childPositions,
+      layout: tree.layout, positions: Object.fromEntries(tree.nodes.map(node => [node.docId, { x: node.x, y: node.y }])) })
+  }
+
+  function viewTree(id: string) {
+    const tree = state.workspace.trees.find(item => item.id === id)
+    if (!tree) throw new Error('这张任务树已不存在。')
+    return tree
+  }
 
   function serialize<T>(operation: () => Promise<T>) {
     const result = queue.then(() => navigator.locks
@@ -38,7 +71,7 @@ export function createWorkspace(storage: Persistence) {
     const global = new Map<string, TaskDocument>(workspace.trees.flatMap(tree => tree.missingDocuments ?? []).map(doc => [doc.id, { ...doc, status: 'todo', missing: true as const }]))
     for (const doc of documents) global.set(doc.id, doc)
     state.documents = Object.fromEntries(global)
-    state.workspace = { ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) }
+    state.workspace = applyViews({ ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) })
   }
 
   async function load() {
@@ -64,6 +97,11 @@ export function createWorkspace(storage: Persistence) {
       state.error = error instanceof Error ? error.message : String(error)
     }).finally(() => { refreshPending = undefined })
     return refreshPending
+  }
+
+  function initializeNewWorkspace() {
+    storage.requestInitialization?.()
+    return refresh()
   }
 
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
@@ -128,41 +166,64 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  function moveNode(id: string, docId: string, point: Point) {
-    return editGraph(id, (tree, graph) => {
-      if (graph.nodes.some(node => node.docId === docId)) {
-        saveNodePosition(tree, docId, point)
-        delete tree.layout
-      }
-    })
+  async function moveNode(id: string, docId: string, point: Point) {
+    const tree = viewTree(id)
+    if (tree.nodes.some(node => node.docId === docId)) saveNodePosition(tree, docId, point)
+    delete tree.layout
+    captureView(tree)
   }
 
-  function moveNodes(id: string, positions: Record<string, Point>) {
-    return editGraph(id, (tree, graph) => {
-      const members = new Set(graph.nodes.map(node => node.docId))
-      for (const [docId, point] of Object.entries(positions)) {
-        if (members.has(docId)) saveNodePosition(tree, docId, point)
-      }
-      delete tree.layout
-    })
+  async function moveNodes(id: string, positions: Record<string, Point>) {
+    const tree = viewTree(id)
+    const members = new Set(tree.nodes.map(node => node.docId))
+    for (const [docId, point] of Object.entries(positions)) {
+      if (members.has(docId)) saveNodePosition(tree, docId, point)
+    }
+    delete tree.layout
+    captureView(tree)
   }
 
-  function setCollapsed(id: string, docId: string, collapsed: boolean) {
-    return editTree(id, tree => {
-      const next = new Set(tree.collapsed ?? [])
-      if (collapsed) next.add(docId)
-      else next.delete(docId)
-      tree.collapsed = [...next]
-    })
+  async function setCollapsed(id: string, docId: string, collapsed: boolean) {
+    const tree = viewTree(id)
+    const next = new Set(tree.collapsed ?? [])
+    if (collapsed) next.add(docId)
+    else next.delete(docId)
+    tree.collapsed = [...next]
+    captureView(tree)
   }
 
-  function arrange(id: string) {
-    return editGraph(id, async (tree, graph) => {
-      const { positions, routes } = await layoutGraph(graph)
-      for (const [docId, point] of positions) saveNodePosition(tree, docId, point)
-      const arranged = { ...graph, nodes: graph.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
-      tree.layout = { key: layoutKey(arranged), routes }
-    })
+  async function setAllCollapsed(id: string, collapsed: boolean) {
+    const tree = viewTree(id)
+    tree.collapsed = collapsed ? [...new Set((tree.composition ?? []).map(edge => edge.target))] : []
+    captureView(tree)
+  }
+
+  async function initializeView(id: string) {
+    if (initializedViews.has(id)) return false
+    const tree = viewTree(id)
+    initializedViews.add(id)
+    const parent = new Map((tree.composition ?? []).map(edge => [edge.source, edge.target]))
+    tree.collapsed = [...new Set((tree.composition ?? []).map(edge => edge.target))]
+      .filter(id => parent.has(id))
+    try { await arrange(id) } catch (error) { initializedViews.delete(id); throw error }
+    return true
+  }
+
+  function clearViews() { views.clear(); initializedViews.clear() }
+
+  function setViewport(id: string, viewport: Viewport) {
+    const tree = viewTree(id)
+    tree.viewport = viewport
+    captureView(tree)
+  }
+
+  async function arrange(id: string) {
+    const tree = viewTree(id)
+    const { positions, routes } = await layoutGraph(tree)
+    for (const [docId, point] of positions) saveNodePosition(tree, docId, point)
+    const arranged = { ...tree, nodes: tree.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
+    tree.layout = { key: layoutKey(arranged), routes }
+    captureView(tree)
   }
 
   async function addDocument(treeId: string, id: string, point?: Point, replacement?: string) {
@@ -207,7 +268,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dashboardID: storage.dashboardID, refresh, edit, editTree, addDocument, changeStatus, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, arrange }
+  return { state, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

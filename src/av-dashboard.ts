@@ -132,41 +132,7 @@ async function formatView(ref: DatabaseRef, name: string, primaryLabel: string, 
   return operations
 }
 
-export async function simplifyTaskMembershipView(tasks: Schema['tasks']) {
-  const database = await readDatabase(tasks)
-  const source = database.keyValues.find(field => field.key.id === tasks.explicit)?.key
-  const membership = database.keyValues.find(field => field.key.id === tasks.effective)?.key
-  if (!source || !membership) return
-  const operations: Operation[] = []
-  if (membership.name !== membershipLabel) {
-    operations.push({ action: 'updateAttrViewCol', ...tasks, id: membership.id, name: membershipLabel, type: 'relation' })
-  }
-  if (source.attributePanelVisibility !== 'hide') {
-    operations.push({ action: 'setAttrViewColAttributePanelVisibility', ...tasks, id: source.id, data: 'hide' })
-  }
-  const viewIDs = database.views.filter(view => view.table
-    ? view.table.columns.some(column => column.id === source.id && !column.hidden)
-    : source.attributePanelVisibility !== 'hide').map(view => view.id)
-  if (viewIDs.length) operations.push({ action: 'setAttrViewColHidden', ...tasks, viewIDs, id: source.id, data: true })
-  await transaction(operations)
-}
-
-async function setDashboardIcon(docID: string, plugin: string) {
-  const filename = `${plugin}.png`
-  const existing = await fetch(`/emojis/${filename}`, { method: 'HEAD', signal: AbortSignal.timeout(15000) })
-  if (!existing.ok) {
-    const image = await fetch(`/plugins/${plugin}/icon.png`, { signal: AbortSignal.timeout(15000) })
-    if (!image.ok) throw new Error(`TaskTree 图标读取失败（HTTP ${image.status}）。`)
-    const body = new FormData()
-    body.set('path', `/data/emojis/${filename}`)
-    body.set('isDir', 'false')
-    body.set('file', await image.blob(), filename)
-    await request('file/putFile', body)
-  }
-  await request('attr/setBlockAttrs', { id: docID, attrs: { icon: filename } })
-}
-
-export async function formatDashboard(schema: Schema, plugin: string) {
+export async function formatDashboard(schema: Schema) {
   const { docID, tasks, trees, edges } = schema
   const [attrs, children] = await Promise.all([
     request<Record<string, string>>('attr/getBlockAttrs', { id: docID }),
@@ -174,7 +140,7 @@ export async function formatDashboard(schema: Schema, plugin: string) {
   ])
   if (attrs.title !== dashboardTitle) return
   if (!attrs.icon) {
-    await setDashboardIcon(docID, plugin).catch(error => {
+    await request('attr/setBlockAttrs', { id: docID, attrs: { icon: '1f333' } }).catch(error => {
       console.warn('TaskTree 无法设置数据库文档图标。', error)
     })
   }
