@@ -15,7 +15,7 @@ if (!['v1.0.0', 'v1.0.1', 'v1.0.2'].includes(revision)) throw Error('Unsupported
 const archive = execFileSync('git', ['archive', revision], { cwd: repo, maxBuffer: 30 * 1024 * 1024 })
 execFileSync('tar', ['-x', '-C', legacy], { input: archive })
 await symlink(resolve(repo, 'node_modules'), join(legacy, 'node_modules'))
-for(const [name,dir] of [['old',legacy],['new',repo]]) await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts'; export {readTreeDocuments} from './src/siyuan.ts';",resolveDir:dir},outfile:join(root, `${name}.mjs`),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
+for(const [name,dir] of [['old',legacy],['new',repo]]) await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts'; export {readTreeDocuments} from './src/siyuan.ts'; export {rows} from './src/av.ts';",resolveDir:dir},outfile:join(root, `${name}.mjs`),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
 const old=await import(pathToFileURL(join(root, 'old.mjs')).href), next=await import(pathToFileURL(join(root, 'new.mjs')).href)
 const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,target.origin),opts)
 async function api(path,data={}){for(let i=0;i<60;i++){const result=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(result.code===0)return result.data;if(result.data?.reason!=='indexUnavailable')throw Error(path+': '+JSON.stringify(result));await new Promise(r=>setTimeout(r,200))}throw Error('index unavailable')}
@@ -79,6 +79,16 @@ await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /多个 TaskTre
 const [duplicateRow]=await api('query/sql',{stmt:`SELECT box,path FROM blocks WHERE id='${duplicate}'`})
 await api('filetree/removeDoc',{notebook:duplicateRow.box,path:duplicateRow.path})
 await api('sqlite/flushTransaction')
+const secondTree=movedData.trees.find(tree=>tree.id==='20261209000001-abcdefg')
+secondTree.nodes.push({docId:kept,title:'keep',x:0,y:0});secondTree.edges.push({source:doc,target:kept,kind:'soft'})
+const liveDocs=await next.readTreeDocuments([doc,kept]);await moved.sync(movedData,liveDocs,true)
+const observer=process.env.TASKTREE_TEST_DELETE_OFFLINE==='1' ? next.avWorkspace('siyuan-tasktree') : moved
+const [deletedRow]=await api('query/sql',{stmt:`SELECT box,path FROM blocks WHERE id='${doc}'`})
+await api('filetree/removeDoc',{notebook:deletedRow.box,path:deletedRow.path});await api('sqlite/flushTransaction')
+await observer.load()
+const movedAttrs=await api('attr/getBlockAttrs',{id:originalDashboard}),movedSchema=JSON.parse(movedAttrs['custom-tasktree-databases'])
+const {av:edgeDB}=await api('av/getAttributeView',{id:movedSchema.edges.avID,blockID:movedSchema.edges.blockID})
+assert.equal(next.rows(edgeDB).size,process.env.TASKTREE_TEST_DELETE_OFFLINE==='1'?1:0,'ambiguous offline relations are retained; confirmed in-session deletion is cleaned')
 // Destructive checks below run only after the disposable-workspace guard above.
 const dashboard=restarted.dashboardID()
 const attrs=await api('attr/getBlockAttrs',{id:dashboard})

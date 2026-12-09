@@ -1,4 +1,5 @@
 import {build} from 'esbuild'
+import assert from 'node:assert/strict'
 import {mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -6,8 +7,8 @@ import {pathToFileURL} from 'node:url'
 if(process.env.TASKTREE_NATIVE_TEST!=='1'||!process.env.TASKTREE_TEST_ORIGIN) throw Error('Requires an empty disposable local instance')
 const target=new URL(process.env.TASKTREE_TEST_ORIGIN);if(!['127.0.0.1','localhost','[::1]'].includes(target.hostname)) throw Error('Only a local instance is supported')
 const temp=await mkdtemp(join(tmpdir(),'tasktree-conflict-'))
-await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts';export {readTreeDocuments} from './src/siyuan.ts';export {rows} from './src/av.ts'",resolveDir:process.cwd()},outfile:join(temp,'bundle.mjs'),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
-const {avWorkspace,readTreeDocuments,rows}=await import(pathToFileURL(join(temp,'bundle.mjs')).href)
+await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts';export {readTreeDocuments} from './src/siyuan.ts';export {rows} from './src/av.ts';export {withSubtasks} from './src/graph.ts'",resolveDir:process.cwd()},outfile:join(temp,'bundle.mjs'),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
+const {avWorkspace,readTreeDocuments,rows,withSubtasks}=await import(pathToFileURL(join(temp,'bundle.mjs')).href)
 const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,target.origin),opts)
 async function api(path,data={}) {for(let i=0;i<50;i++){const r=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(r.code===0)return r.data;if(r.data?.reason!=='indexUnavailable')throw Error(JSON.stringify(r));await new Promise(r=>setTimeout(r,200))}throw Error('not indexed')}
 if((await api('notebook/lsNotebooks')).notebooks.length!==0) throw Error('Requires an empty disposable workspace')
@@ -20,4 +21,7 @@ let before=await getRows();const row=before.find(x=>x.doc===child);if(!row)throw
 await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'removeAttrViewBlock',...schema.tasks,srcIDs:[row.id]}]}]})
 let removed=await getRows();if(removed.some(x=>x.doc===child))throw Error('row not removed')
 const loaded=await store.load();docs=await readTreeDocuments([root]);await store.sync(loaded,docs,false);let after=await getRows()
-console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:after.some(x=>x.doc===child)}));await rm(temp,{recursive:true,force:true})
+assert.ok(after.some(x=>x.doc===child),'a directly removed automatic descendant is re-enrolled from the live document hierarchy')
+loaded.trees[0].excluded=[child];await store.sync(loaded,docs,true)
+const refreshed=await store.load();assert.ok(!withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'explicit per-tree exclusion survives reload')
+console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true}));await rm(temp,{recursive:true,force:true})

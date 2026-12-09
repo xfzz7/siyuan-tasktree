@@ -23,6 +23,13 @@ const edgeKey = ({ tree, source, target, origin }: StoredEdge) => JSON.stringify
 const sameSet = (left: string[], right: string[]) =>
   left.length === right.length && right.every(id => left.includes(id))
 
+export function isConfirmedDeletedEdge(oldTree: string[], newTree: string[], oldEndpoints: string[][], newEndpoints: string[][], deletedRows: Set<string>) {
+  return sameSet(newTree, oldTree) && oldEndpoints.some((endpoint, index) =>
+    endpoint.some(id => deletedRows.has(id)) && !newEndpoints[index].length) &&
+    oldEndpoints.every((endpoint, index) => sameSet(newEndpoints[index], endpoint) ||
+      (!newEndpoints[index].length && endpoint.some(id => deletedRows.has(id))))
+}
+
 function hasConfiguredFields(spec: Schema[typeof databaseRoles[number]], database: Awaited<ReturnType<typeof readDatabase>>) {
   return Object.entries(spec).every(([key, id]) => key === 'avID' || key === 'blockID' ||
     database.keyValues.some(field => field?.key?.id === id))
@@ -280,6 +287,7 @@ export function avWorkspace(plugin: string) {
   let current: ReturnType<typeof readWorkspace>
   let legacyReported = false
   let initializeRequested = false
+  let orphanReported = false
 
   async function migrateLegacyFiles() {
     if (schema.nativeStorage === 1 || legacyReported) return
@@ -397,8 +405,8 @@ export function avWorkspace(plugin: string) {
     }
   }
 
-  async function cleanupDeleted(workspace: Workspace, documents: Documents = new Map()) {
-    const ids = new Set<string>([...current.tasks.keys(), ...documents.keys()])
+  async function cleanupDeleted(workspace: Workspace, documents: Documents = new Map(), previous?: ReturnType<typeof readWorkspace>) {
+    const ids = new Set<string>([...current.tasks.keys(), ...documents.keys(), ...(previous?.tasks.keys() ?? [])])
     for (const tree of workspace.trees) {
       for (const node of tree.nodes) ids.add(node.docId)
       for (const id of tree.excluded ?? []) ids.add(id)
@@ -411,12 +419,24 @@ export function avWorkspace(plugin: string) {
     const deleted = new Set(all.filter(id => validity.get(id) === 'deleted'))
     if (!deleted.size) return deleted
     const rowIDs = new Set([...current.tasks].filter(([id]) => deleted.has(id)).map(([, row]) => row.id))
+    for (const [id, row] of previous?.tasks ?? []) if (deleted.has(id)) rowIDs.add(row.id)
     const edgeIDs = [...current.edges.values(), ...current.orphanEdges]
       .filter(row => [schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => rowIDs.has(id))))
       .map(row => row.id)
+    if (previous) {
+      const previousRows = new Map([...previous.edges.values(), ...previous.orphanEdges].map(row => [row.id, row]))
+      for (const row of current.orphanEdges) {
+        const old = previousRows.get(row.id)
+        if (!old) continue
+        const endpoints = [schema.edges.source, schema.edges.target]
+        if (isConfirmedDeletedEdge(relation(old, schema.edges.tree), relation(row, schema.edges.tree),
+          endpoints.map(key => relation(old, key)), endpoints.map(key => relation(row, key)), rowIDs)) edgeIDs.push(row.id)
+      }
+    }
     const operations: Operation[] = []
-    if (edgeIDs.length) operations.push(removeRows(schema.edges, edgeIDs))
-    if (rowIDs.size) operations.push(removeRows(schema.tasks, [...rowIDs]))
+    if (edgeIDs.length) operations.push(removeRows(schema.edges, [...new Set(edgeIDs)]))
+    const existingTaskRows = [...current.tasks.values()].filter(row => rowIDs.has(row.id)).map(row => row.id)
+    if (existingTaskRows.length) operations.push(removeRows(schema.tasks, existingTaskRows))
     pruneDeletedDocuments(workspace, deleted)
     const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length).map(tree => [tree.id, tree.excluded!]))
     const nextSchema = { ...schema, excluded }
@@ -431,10 +451,15 @@ export function avWorkspace(plugin: string) {
     dashboardID: () => schema?.docID ?? '',
     requestInitialization() { initializeRequested = true },
     async load() {
+      const previous = current
       await initialize()
       schema = await readSchema(schema.docID)
       current = readWorkspace(schema, await snapshot(schema), {})
-      await cleanupDeleted(current.workspace)
+      await cleanupDeleted(current.workspace, new Map(), previous)
+      if (current.orphanEdges.length && !orphanReported) {
+        orphanReported = true
+        await request('notification/pushMsg', { msg: 'TaskTree 发现端点不完整的依赖；已保留，请在原生依赖库中检查。', timeout: 10000 }).catch(() => undefined)
+      }
       return current.workspace
     },
     async sync(workspace: Workspace, docs: Documents, writeSources: boolean) {
