@@ -7,7 +7,6 @@ import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { documentValidity, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
 import { pruneDeletedDocuments } from './deleted-documents'
-import { isDiscardableLegacyLayout } from './legacy-layout'
 
 type Origin = keyof typeof sourceOptions
 type StoredEdge = Dependency & { tree: string; origin: Origin }
@@ -314,11 +313,23 @@ export function avWorkspace(plugin: string) {
       if (existing && existing.key.type !== 'text') throw new Error(`TaskTree 依赖字段「${name}」类型不正确。`)
       if (!existing) {
         if (data.edges.keyValues.some(field => field.key.name === name)) throw new Error(`存在同名字段「${name}」，请先重命名后重试。`)
+        // Only the original managed table is eligible. Never change user views
+        // or fields that already existed before this initialization attempt.
+        const managed = data.edges.views.filter(view => view.table && view.name === '依赖清单')
+        const defaultView = managed.length === 1 ? managed[0] :
+          data.edges.views.length === 1 && data.edges.views[0].table && ['表格', 'Table'].includes(data.edges.views[0].name) ? data.edges.views[0] : undefined
         const previousKeyID = data.edges.keyValues.at(-1)?.key.id
         await request('av/addAttributeViewKey', { avID: schema.edges.avID, blockID: schema.edges.blockID,
           keyID: id, keyName: name, keyType: 'text', keyIcon: '', previousKeyID })
         data = await snapshot(schema)
         if (!data.edges.keyValues.some(field => field.key.id === id && field.key.type === 'text')) throw new Error('TaskTree 依赖字段创建回读失败。')
+        if (defaultView) {
+          await transaction([{ action: 'setAttrViewColHidden', ...schema.edges, viewID: defaultView.id, id, data: true }])
+          data = await snapshot(schema)
+          if (!data.edges.views.find(view => view.id === defaultView.id)?.table?.columns.find(column => column.id === id)?.hidden) {
+            throw new Error('TaskTree 依赖辅助字段显示状态回读失败。')
+          }
+        }
       }
     }
     const taskIDs = new Map([...rows(data.tasks).values()].map(row => {
@@ -334,6 +345,7 @@ export function avWorkspace(plugin: string) {
       for (const [relationKey, textKey] of [[schema.edges.source, fields.source], [schema.edges.target, fields.target]]) {
         const ids = relation(row, relationKey)
         const doc = ids.length === 1 ? taskIDs.get(ids[0]) : undefined
+        if (!doc || !validID.test(doc)) throw new Error('依赖端点文档尚未同步完整；请稍后重试。')
         if (doc && validID.test(doc) && text(row, textKey) !== doc) {
           operations.push(updateCell(schema.edges, row, textKey, textCell(doc)))
           expected.push({ row: row.id, key: textKey, doc })
@@ -350,28 +362,39 @@ export function avWorkspace(plugin: string) {
   }
 
   async function migrateLegacyFiles() {
-    if (schema.nativeStorage === 1 || legacyReported) return
+    if (schema.nativeStorage === 2) return
+    let needsUser = false
     try {
-      let files = await readDirectory(`/data/storage/petal/${plugin}`)
-      if (files.some(file => !file.isDir && file.name === 'layout.json')) {
-        const layout = await pluginStorage(plugin, 'layout.json').load()
-        if (isDiscardableLegacyLayout(layout)) {
-          await request('file/removeFile', { path: `/data/storage/petal/${plugin}/layout.json` })
-          files = await readDirectory(`/data/storage/petal/${plugin}`)
-          if (files.some(file => file.name === 'layout.json')) throw new Error('旧布局文件清理后仍存在。')
-        }
+      const verified = readWorkspace(schema, await snapshot(schema), {})
+      if (verified.orphanEdges.length) {
+        needsUser = true
+        throw new Error('原生依赖存在不完整关联，无法确认同步完成。')
       }
-      if (files.length) {
-        await request('notification/pushMsg', { msg: 'TaskTree 已找到旧版存储文件；其中可能包含无法自动判断的历史数据，文件已保留，请检查后再手动处理。', timeout: 12000 })
-      } else {
-        const migrated = { ...schema, nativeStorage: 1 as const }
-        await saveSchema(migrated)
-        const checked = await readSchema(schema.docID)
-        if (checked.nativeStorage !== 1) throw new Error('原生迁移标记回读失败。')
-        schema = checked
+      const dir = `/data/storage/petal/${plugin}`
+      const files = await readDirectory(dir)
+      if (files.some(file => !file.isDir && file.name === 'trees.json') && !schema.legacyTreesMigrated) {
+        needsUser = true
+        throw new Error('历史任务树尚无法确认已迁移，已保留历史文件。')
       }
-      legacyReported = true
-    } catch (error) { console.warn('TaskTree 无法完成旧版文件检查；原生数据仍可使用。', error) }
+      const obsolete = new Set(['av-location.json', 'av-backup.json', 'av-recovery.json', 'av-before-aggregate.json',
+        'av-before-composition.json', 'aggregate-migration-report.json', 'layout.json'])
+      const discard = files.filter(file => !file.isDir && (obsolete.has(file.name) ||
+        /^av-orphaned-\d{14}-[a-z0-9]{7}\.json$/.test(file.name) || (file.name === 'trees.json' && schema.legacyTreesMigrated)))
+      for (const file of discard) await request('file/removeFile', { path: `${dir}/${file.name}` })
+      const remaining = await readDirectory(dir)
+      if (discard.some(file => remaining.some(item => !item.isDir && item.name === file.name))) throw new Error('旧文件清理回读失败。')
+      const migrated = { ...schema, nativeStorage: 2 as const }
+      await saveSchema(migrated)
+      const checked = await readSchema(schema.docID)
+      if (checked.nativeStorage !== 2) throw new Error('原生迁移标记回读失败。')
+      schema = checked
+    } catch (error) {
+      console.warn('TaskTree 无法完成旧版文件迁移，将在下次加载时重试。', error)
+      if (needsUser && !legacyReported) {
+        legacyReported = true
+        await request('notification/pushMsg', { msg: 'TaskTree 无法安全完成历史数据迁移，请检查思源同步状态及历史任务树。', timeout: 12000 }).catch(() => undefined)
+      }
+    }
   }
 
   async function initialize() {
@@ -395,6 +418,9 @@ export function avWorkspace(plugin: string) {
     }
     schema = found ?? await createSchema()
     initializeRequested = false
+    if (schema.recovering) {
+      throw new Error('检测到旧版未完成的数据库恢复；已停止初始化，请先检查原生数据库和保留的历史文件。')
+    }
     if (schema.ready) {
       // A failed or incomplete snapshot is never evidence that the AV should
       // be recreated from a stale backup.
@@ -403,9 +429,6 @@ export function avWorkspace(plugin: string) {
       await migrateLegacyFiles()
       await prepareDashboard()
       return
-    }
-    if (schema.recovering) {
-      throw new Error('检测到旧版未完成的数据库恢复；已停止初始化，请先检查原生数据库和保留的历史文件。')
     }
     const files = await readDirectory('/data/storage/av')
     const filenames = new Set(files.filter(file => !file.isDir).map(file => file.name))
@@ -416,6 +439,7 @@ export function avWorkspace(plugin: string) {
       throw new Error('数据库初始化状态不完整或暂时不可读；已停止写入，请检查思源同步后重试。')
     }
     await installSchema(schema)
+    await prepareDashboard()
     await ensureEdgeDocumentFields()
     const legacy = parseWorkspace(await legacyFile.load())
     current = readWorkspace(schema, await snapshot(schema), {})
@@ -453,8 +477,10 @@ export function avWorkspace(plugin: string) {
       })) throw new Error('TaskTree 数据库迁移回读失败；旧文件已保留，可检查后重试。')
     }
     const { recovering: _recovering, ...initialized } = schema
-    schema = { ...initialized, ready: true }
+    schema = { ...initialized, ready: true, legacyTreesMigrated: true }
     await saveSchema(schema)
+    schema = await readSchema(schema.docID)
+    if (!schema.ready || !schema.legacyTreesMigrated) throw new Error('历史任务树迁移标记回读失败；旧文件已保留。')
     await migrateLegacyFiles()
     await prepareDashboard()
   }

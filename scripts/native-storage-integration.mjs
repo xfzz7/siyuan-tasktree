@@ -34,29 +34,69 @@ const oldSchema=JSON.parse((await api('attr/getBlockAttrs',{id:ws.dashboardID()}
 const oldEdges=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID:oldSchema.edges.blockID})).av
 const originalView=oldEdges.views.find(view=>view.table), originalColumn=originalView.table.columns[0].id
 await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'setAttrViewColsWidth',...oldSchema.edges,viewID:originalView.id,data:{[originalColumn]:'333px'}}]}]})
+const customViewID='20261210000000-abcdefg'
+await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'addAttrViewView',...oldSchema.edges,id:customViewID,name:'用户视图',layout:'table'},{action:'setAttrViewBlockView',...oldSchema.edges,id:originalView.id}]}]})
 const configuredView=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID:oldSchema.edges.blockID})).av.views.find(view=>view.id===originalView.id)
 let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'});assert.ok(entries.length>0)
-if (process.env.TASKTREE_TEST_UNKNOWN_LAYOUT === '1') {
-  const path='/data/storage/petal/siyuan-tasktree/layout.json'
-  const response=await fetch('/api/file/getFile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})})
-  const layout=await response.json();layout[initial.trees[0].id].unknownBusinessData='retain'
-  const form=new FormData();form.set('path',path);form.set('isDir','false');form.set('file',new Blob([JSON.stringify(layout)],{type:'application/json'}),'layout.json')
-  const written=await (await fetch('/api/file/putFile',{method:'POST',body:form})).json();assert.equal(written.code,0)
+const obsolete=['av-location.json','av-backup.json','av-recovery.json','av-before-aggregate.json','av-before-composition.json','aggregate-migration-report.json','layout.json','av-orphaned-20261209000000-abcdefg.json']
+async function put(name,contents) { const form=new FormData();form.set('path','/data/storage/petal/siyuan-tasktree/'+name);form.set('isDir','false');form.set('file',new Blob([contents]),name);assert.equal((await (await fetch('/api/file/putFile',{method:'POST',body:form})).json()).code,0) }
+for (const name of obsolete) await put(name,name==='av-backup.json' ? '{broken' : JSON.stringify({tasks:[{id:removed}],edges:[{source:doc,target:removed}]}))
+await put('user-data.json','keep')
+if(process.env.TASKTREE_TEST_OLD_MARKER==='1') {
+ const attrs=await api('attr/getBlockAttrs',{id:ws.dashboardID()}), schema=JSON.parse(attrs['custom-tasktree-databases'])
+ schema.nativeStorage=1;await api('attr/setBlockAttrs',{id:ws.dashboardID(),attrs:{'custom-tasktree-databases':JSON.stringify(schema)}})
 }
 const newer=next.avWorkspace('siyuan-tasktree')
+if(process.env.TASKTREE_TEST_UNVERIFIED_TREES==='1') {
+ await put('trees.json','{unverified')
+ await newer.load()
+ const entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
+ assert.ok(obsolete.every(name=>entries.some(file=>file.name===name)),'unverified historical business data must block cleanup')
+ const attrs=await api('attr/getBlockAttrs',{id:newer.dashboardID()})
+ assert.notEqual(JSON.parse(attrs['custom-tasktree-databases']).nativeStorage,2)
+ await api('file/removeFile',{path:'/data/storage/petal/siyuan-tasktree/trees.json'})
+}
+if(process.env.TASKTREE_TEST_FAIL_CLEAN==='1') {
+ const before=globalThis.fetch;let removedFiles=0,notifications=0
+ globalThis.fetch=(url,opts)=>{
+  if(String(url).includes('/api/notification/pushMsg')) notifications++
+  return String(url).includes('/api/file/removeFile') && ++removedFiles===2
+   ? Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated cleanup failure'}),{headers:{'Content-Type':'application/json'}})) : before(url,opts)
+ }
+ try { await newer.load() } finally { globalThis.fetch=before }
+ assert.equal(notifications,0,'retryable cleanup failures should not require user intervention')
+ const attrs=await api('attr/getBlockAttrs',{id:newer.dashboardID()}), incomplete=JSON.parse(attrs['custom-tasktree-databases'])
+ assert.notEqual(incomplete.nativeStorage,2,'partial cleanup must not be marked complete')
+ const remaining=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
+ assert.ok(remaining.some(item=>obsolete.includes(item.name)),'remaining files should survive interruption')
+}
 if(process.env.TASKTREE_TEST_FAIL_FIELD==='1') {
  const fetchBeforeFailure=globalThis.fetch;let adds=0
  globalThis.fetch=(url,opts)=>String(url).includes('/api/av/addAttributeViewKey') && ++adds===2
   ? Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated field failure'}),{headers:{'Content-Type':'application/json'}}))
   : fetchBeforeFailure(url,opts)
  try { await assert.rejects(newer.load(),/simulated field failure/) } finally { globalThis.fetch=fetchBeforeFailure }
+ const remaining=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
+ assert.ok(obsolete.every(name=>remaining.some(file=>file.name===name)),'field failure must not clean legacy files')
 }
 let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
 const schemaAfterUpgrade=JSON.parse((await api('attr/getBlockAttrs',{id:newer.dashboardID()}))['custom-tasktree-databases'])
 assert.ok(schemaAfterUpgrade.edgeDocuments?.source && schemaAfterUpgrade.edgeDocuments?.target)
+assert.equal(schemaAfterUpgrade.nativeStorage,2,'unknown files must not block migration marker')
+let postMigrationReads=0;const scanFetch=globalThis.fetch
+globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree'))postMigrationReads++;return scanFetch(url,opts)}
+try { await next.avWorkspace('siyuan-tasktree').load();assert.equal(postMigrationReads,0,'unknown file must not trigger repeated scanning') } finally { globalThis.fetch=scanFetch }
 const migratedEdges=(await api('av/getAttributeView',{id:schemaAfterUpgrade.edges.avID,blockID:schemaAfterUpgrade.edges.blockID})).av
 for(const id of Object.values(schemaAfterUpgrade.edgeDocuments)) assert.equal(migratedEdges.keyValues.filter(field=>field.key.id===id).length,1,'partial migration must not duplicate fields')
 const migratedView=migratedEdges.views.find(view=>view.id===originalView.id)
+for(const id of Object.values(schemaAfterUpgrade.edgeDocuments)) {
+ assert.equal(migratedView.table.columns.find(column=>column.id===id)?.hidden,true,'new internal fields should be hidden')
+ assert.notEqual(migratedEdges.views.find(view=>view.id===customViewID).table.columns.find(column=>column.id===id)?.hidden,true,'user view must not be changed')
+}
+const edgeRows=[...next.rows(migratedEdges).values()];assert.ok(edgeRows.some(row=>row.cells.get(schemaAfterUpgrade.edgeDocuments.source)?.text?.content===doc && row.cells.get(schemaAfterUpgrade.edgeDocuments.target)?.text?.content===kept),'endpoint IDs should be backfilled')
+await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'setAttrViewColHidden',...schemaAfterUpgrade.edges,viewID:originalView.id,id:schemaAfterUpgrade.edgeDocuments.source,data:false}]}]})
+await next.avWorkspace('siyuan-tasktree').load()
+assert.equal((await api('av/getAttributeView',{id:schemaAfterUpgrade.edges.avID,blockID:schemaAfterUpgrade.edges.blockID})).av.views.find(view=>view.id===originalView.id).table.columns.find(column=>column.id===schemaAfterUpgrade.edgeDocuments.source).hidden,false,'user visibility should survive reload')
 assert.equal(migratedView.table.columns.find(column=>column.id===originalColumn).width,configuredView.table.columns.find(column=>column.id===originalColumn).width,'existing view column width must survive field migration')
 assert.ok(loaded.trees[0].edges.some(edge=>edge.source===doc && edge.target===kept && edge.kind==='soft'))
 await newer.sync(loaded,docs,false);assert.equal(docs.get(doc).status,'done')
@@ -71,12 +111,13 @@ finally { globalThis.fetch=liveFetch }
 loaded.trees[0].nodes=loaded.trees[0].nodes.filter(node=>node.docId!==doc && node.docId!==removed);loaded.trees[0].edges=[];await newer.sync(loaded,docs,true);loaded=await newer.load();assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept],'old recovery must not restore a removed task')
 assert.equal(loaded.trees.find(tree=>tree.id==='20261209000001-abcdefg')?.nodes[0]?.docId,doc,'removing a member from one tree must preserve its other membership')
 entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
-assert.equal(entries.some(item=>item.name==='layout.json'),process.env.TASKTREE_TEST_UNKNOWN_LAYOUT==='1','unknown legacy content must be preserved; known view state can be removed')
+for(const name of obsolete) assert.equal(entries.some(item=>item.name===name),false,'obsolete file must be removed: '+name)
+assert.equal(entries.some(item=>item.name==='user-data.json'),true,'unknown file must be preserved')
 for(const item of entries) if(!item.isDir)await api('file/removeFile',{path:'/data/storage/petal/siyuan-tasktree/'+item.name})
 const restarted=next.avWorkspace('siyuan-tasktree');loaded=await restarted.load();assert.equal(loaded.trees.length,2);assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept]);assert.equal(loaded.trees[1].nodes[0].docId,doc)
 entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);assert.equal(entries?.length??0,0)
 const restartAttrs=await api('attr/getBlockAttrs',{id:restarted.dashboardID()})
-assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,1)
+assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,2)
 assert.deepEqual(JSON.parse(restartAttrs['custom-tasktree-databases']).edgeDocuments,schemaAfterUpgrade.edgeDocuments,'retries must reuse native field IDs')
 let legacyReads=0;const checkedFetch=globalThis.fetch
 globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree')) legacyReads++;return checkedFetch(url,opts)}

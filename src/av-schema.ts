@@ -24,7 +24,8 @@ interface Schema {
   version: 1
   docID: string
   ready: boolean
-  nativeStorage?: 1
+  nativeStorage?: 1 | 2
+  legacyTreesMigrated?: true
   edgeDocuments?: { source: string; target: string }
   recovering?: boolean
   excluded?: Record<string, string[]>
@@ -57,7 +58,8 @@ export function parseSchema(docID: string, raw: string) {
   }
   if (schema.version !== 1 || schema.docID !== docID || typeof schema.ready !== 'boolean' ||
     (schema.recovering !== undefined && typeof schema.recovering !== 'boolean') ||
-    (schema.nativeStorage !== undefined && schema.nativeStorage !== 1) ||
+    (schema.nativeStorage !== undefined && schema.nativeStorage !== 1 && schema.nativeStorage !== 2) ||
+    (schema.legacyTreesMigrated !== undefined && schema.legacyTreesMigrated !== true) ||
     (schema.edgeDocuments !== undefined && (!schema.edgeDocuments || typeof schema.edgeDocuments !== 'object' || !idPattern.test(schema.edgeDocuments.source) || !idPattern.test(schema.edgeDocuments.target) || schema.edgeDocuments.source === schema.edgeDocuments.target)) ||
     fields.some(key => !schema[key] || Object.keys(shape[key]).some(field =>
       !idPattern.test((schema[key] as unknown as Record<string, string>)[field])))) {
