@@ -83,3 +83,31 @@ test('aggregate prerequisite transmits the explicit constraint to its child, not
   const noDependency = { ...tree, edges: [] }
   assert.equal(projectDecisions([noDependency], [noDependency], docs).decisions.get('child')!.importance, undefined)
 })
+
+test('cross-tree cycle aborts suggestions without losing original data or blocker details', async () => {
+  const { projectDecisionInputs, projectDecisions } = await import('../src/decision-projection.ts')
+  const due = { timestamp: Date.UTC(2026, 11, 12, 5), hasTime: true }
+  const docs = {
+    a: { id: 'a', title: 'A', path: '', status: 'todo' as const, attributes: { importance: '低' as const } },
+    b: { id: 'b', title: 'B', path: '', status: 'todo' as const },
+    c: { id: 'c', title: 'Unrelated', path: '', status: 'todo' as const, attributes: { importance: '高' as const, due } },
+  }
+  const tree = (id: string, source: string, target: string) => ({
+    id, name: id, nodes: [source, target, 'c'].map(docId => ({ docId, title: docId, x: 0, y: 0 })),
+    edges: [{ source, target, kind: 'hard' as const }],
+  })
+  const trees = [tree('one', 'a', 'b'), tree('two', 'b', 'a')]
+  for (const t of trees) assert.doesNotThrow(() => projectDecisions([t], trees, docs))
+  assert.throws(() => projectDecisions(trees, trees, docs), /循环/)
+  const projection = projectDecisionInputs(trees, trees, docs)
+  assert.equal(projection.tasks.length, 3)
+  assert.equal(projection.relations.length, 2)
+  assert.equal(projection.execution.a.global.status, 'blocked')
+  assert.equal(projection.execution.b.global.status, 'blocked')
+  assert.equal(projection.execution.c.global.status, 'executable')
+  const raw = calculateDecisions(projection.tasks, [])
+  assert.equal(raw.get('a')?.base, 20)
+  assert.equal(raw.get('a')?.ownDeadline, undefined)
+  assert.equal(raw.get('c')?.base, 85)
+  assert.equal(raw.get('c')?.ownDeadline, due.timestamp)
+})

@@ -323,6 +323,11 @@ function layout() {
   })
 }
 
+function openTaskList() {
+  const id = props.model.dashboardID()
+  if (id) props.openDocument(id)
+}
+
 function open(id: string) {
   if (state.documents[id] && !state.documents[id].missing) props.openDocument(id)
 }
@@ -399,7 +404,7 @@ function confirmRemoval() {
           </div>
           <div class="tt-menu-section">
             <button class="tt-menu-action" @click="model.refresh(); treeMenu && (treeMenu.open = false)">刷新文档</button>
-            <button v-if="state.ready" class="tt-menu-action" @click="openDocument(model.dashboardID()); treeMenu && (treeMenu.open = false)">打开原生数据库 ↗</button>
+            <button v-if="state.ready" class="tt-menu-action" @click="openTaskList(); treeMenu && (treeMenu.open = false)">打开原生数据库 ↗</button>
           </div>
         </div>
       </details>
@@ -426,7 +431,7 @@ function confirmRemoval() {
         <button v-if="state.error.includes('未找到 TaskTree 工作空间')" class="tt-btn tt-primary" @click="model.initializeNewWorkspace()">确认已完成同步，初始化新工作空间</button>
       </div>
       <template v-else>
-        <DecisionCanvas v-if="decisionView" :key="decisionSession" :start-all="decisionGlobal" :trees="state.workspace.trees" :current-tree="tree" :documents="state.documents" :model="model" :open-document="open" />
+        <DecisionCanvas v-if="decisionView" :key="decisionSession" :start-all="decisionGlobal" :trees="state.workspace.trees" :current-tree="tree" :documents="state.documents" :model="model" :open-document="open" :open-task-list="openTaskList" :read-only="!!state.workspace.readOnlyReason" />
         <div v-if="tree" v-show="!decisionView" class="tt-body">
           <div class="tt-graph">
             <div class="tt-canvas-actions">
@@ -473,7 +478,7 @@ function confirmRemoval() {
                 <p v-if="doc.attributes?.scheduled" class="tt-hint">计划：{{ dateText(doc.attributes.scheduled.timestamp, doc.attributes.scheduled.hasTime) }}<template v-if="doc.attributes.scheduled.end !== undefined"> 至 {{ dateText(doc.attributes.scheduled.end, doc.attributes.scheduled.hasTime) }}</template></p>
                 <p v-if="doc.attributes?.due" class="tt-hint">截止：{{ dateText(doc.attributes.due.timestamp, doc.attributes.due.hasTime) }}</p>
                 <p v-if="doc.attributes?.duration !== undefined" class="tt-hint">预计耗时：{{ doc.attributes.duration >= 60 && doc.attributes.duration % 60 === 0 ? `${doc.attributes.duration / 60} 小时` : `${doc.attributes.duration} 分钟` }}</p>
-                <button class="tt-btn" @click="openDocument(model.dashboardID())">在任务清单中编辑 ↗</button>
+                <button class="tt-btn" @click="openTaskList">在任务清单中编辑 ↗</button>
                 <p class="tt-hint">全局：{{ execution?.global.status === 'blocked' ? '被阻塞' : execution?.global.status === 'executable' ? '可执行' : '不适用' }}</p>
                 <p v-for="blocker in execution?.global.blockers" :key="blocker.treeId + blocker.taskId" class="tt-hint">{{ blocker.treeName }}：{{ blocker.taskTitle }}</p>
               </template>

@@ -6,7 +6,7 @@ import type { DecisionTask } from './decision.ts'
 
 export interface MatrixEdge extends Dependency { treeIds: string[] }
 /** Build once from the complete scope; never filter on executability before scoring. */
-export function projectDecisions(trees: TaskTree[], allTrees: TaskTree[], documents: Record<string, TaskDocument>) {
+export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], documents: Record<string, TaskDocument>) {
   const aggregates = aggregateTasks(documents)
   const execution = executionByTree(allTrees, documents)
   const ids = new Set(trees.flatMap(tree => tree.nodes.map(node => node.docId)))
@@ -44,6 +44,11 @@ export function projectDecisions(trees: TaskTree[], allTrees: TaskTree[], docume
       }
     }
   }
-  const decisions = calculateDecisions(tasks, [...effective.values()])
-  return { tasks, decisions, execution, relations: [...relations.values()], effective: [...effective.values()] }
+  return { tasks, execution, relations: [...relations.values()], effective: [...effective.values()] }
+}
+
+/** Strict scoring entry point for consumers that require a decision result. */
+export function projectDecisions(...args: Parameters<typeof projectDecisionInputs>) {
+  const inputs = projectDecisionInputs(...args)
+  return { ...inputs, decisions: calculateDecisions(inputs.tasks, inputs.effective) }
 }
