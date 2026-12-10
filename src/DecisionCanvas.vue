@@ -7,12 +7,14 @@ import type { TaskWorkspace } from './workspace'
 import { projectDecisionInputs } from './decision-projection'
 import { calculateDecisions, urgencyCoordinate } from './decision'
 import { groupDecisionPoints } from './decision-layout'
+import { archivedInEveryMembership } from './archive'
 
 const props = defineProps<{ startAll?: boolean; trees: TaskTree[]; currentTree?: TaskTree; documents: Record<string, TaskDocument>; model: TaskWorkspace; openDocument: (id: string) => void; openTaskList: () => void; readOnly: boolean }>()
 const scope = ref<'tree' | 'all'>(props.currentTree && !props.startAll ? 'tree' : 'all')
 const mode = ref<'action' | 'raw'>('action')
 const filter = ref<'executable' | 'unfinished'>('executable')
 const showDone = ref(false)
+const showArchived = ref(false)
 const edgeMode = ref<'hidden' | 'selected' | 'all'>('selected')
 const selected = ref('')
 const expanded = ref<string[]>([])
@@ -27,6 +29,10 @@ function fitInitial() { if (!initiallyFitted && flow) { initiallyFitted = true; 
 const activeTrees = computed(() => scope.value === 'all' ? props.trees : props.currentTree ? [props.currentTree] : [])
 const projection = computed(() => projectDecisionInputs(activeTrees.value, props.trees, props.documents))
 const rawAttributes = computed(() => calculateDecisions(projection.value.tasks, []))
+const archived = computed(() => {
+  const finished = new Set(projection.value.tasks.filter(task => task.finished).map(task => task.id))
+  return archivedInEveryMembership(activeTrees.value, id => finished.has(id) ? 'done' : undefined)
+})
 const scoring = computed(() => {
   try { return { decisions: calculateDecisions(projection.value.tasks, projection.value.effective), error: '' } }
   catch (e) { return { decisions: undefined, error: e instanceof Error ? e.message : String(e) } }
@@ -41,7 +47,7 @@ const sourceName = (id?: string) => id ? props.documents[id]?.title ?? id : '无
 const dateText = (value?: number) => value === undefined ? '未设置' : new Date(value).toLocaleString()
 const stateText = (id: string) => {
   const task = taskById.value.get(id)
-  if (task?.finished) return '已完成'
+  if (task?.finished) return archived.value.has(id) ? '已完成 · 已归档' : '已完成'
   const status = projection.value.execution[id]?.global.status
   return status === 'blocked' ? '被阻塞' : status === 'executable' ? props.documents[id]?.status === 'doing' ? '进行中' : '可执行' : '不可用'
 }
@@ -54,7 +60,7 @@ const groups = computed<Group[]>(() => {
   const points: { id: string; x: number; y: number; region: string }[] = []
   for (const task of p.tasks) {
     const status = p.execution[task.id]?.global.status
-    if (task.finished ? !showDone.value : filter.value === 'executable' && status !== 'executable') continue
+    if (task.finished ? !(archived.value.has(task.id) ? showArchived.value : showDone.value) : filter.value === 'executable' && status !== 'executable') continue
     const result = decisions.get(task.id)!
     const importance = mode.value === 'raw' ? result.base : result.importance
     const deadline = mode.value === 'raw' ? result.ownDeadline : result.deadline
@@ -119,6 +125,10 @@ watch(() => projection.value.tasks, tasks => {
   if (selected.value && !available.has(selected.value)) selected.value = ''
   expanded.value = expanded.value.filter(id => available.has(id))
 })
+watch([archived, showArchived], ([ids, visible]) => {
+  if (!visible && ids.has(selected.value)) selected.value = ''
+  if (!visible) expanded.value = expanded.value.filter(id => !ids.has(id))
+})
 watch([mode, () => scoring.value.error], ([current, scoringError]) => {
   if (current === 'action' && scoringError) { selected.value = ''; expanded.value = [] }
 })
@@ -131,6 +141,7 @@ watch([mode, () => scoring.value.error], ([current, scoringError]) => {
       <label>模式 <select v-model="mode"><option value="action">行动建议</option><option value="raw">原始属性</option></select></label>
       <label>筛选 <select v-model="filter"><option value="executable">仅可执行</option><option value="unfinished">全部未完成</option></select></label>
       <label><input v-model="showDone" type="checkbox"> 已完成</label>
+      <label><input v-model="showArchived" type="checkbox"> 已归档</label>
       <label>依赖线 <select v-model="edgeMode"><option value="hidden">隐藏</option><option value="selected">选中时</option><option value="all">全部</option></select></label>
       <button class="tt-btn" @click="flow?.fitView({ padding: 0.1 })">适合画布</button><span class="tt-decision-legend">↑ 依赖提升 · ▣ 被阻塞 · ◐ 进行中 · 实线硬依赖 / 虚线软依赖</span>
     </div>

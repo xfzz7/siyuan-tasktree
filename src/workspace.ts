@@ -272,6 +272,26 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
+  function changeArchived(treeId: string, id: string, archived: boolean) {
+    return serialize(async () => {
+      const workspace = await storage.load()
+      if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
+      const tree = workspace.trees.find(item => item.id === treeId)
+      if (!tree) throw new Error('这张任务树已不存在。')
+      const index = await documentIndex(workspace)
+      await storage.sync(workspace, index, false)
+      if (archived && (index.get(id)?.status !== 'done' || !withSubtasks(tree, [...index.values()]).nodes.some(node => node.docId === id))) {
+        throw new Error('只能归档这张任务树里已完成的任务。')
+      }
+      const ids = new Set(tree.archived ?? [])
+      if (archived) ids.add(id)
+      else ids.delete(id)
+      tree.archived = [...ids]
+      await storage.sync(workspace, index, false)
+      publish(workspace, [...index.values()])
+    })
+  }
+
   function changeAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
     return serialize(async () => {
       await storage.load()
@@ -280,7 +300,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeAttribute, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
+  return { state, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

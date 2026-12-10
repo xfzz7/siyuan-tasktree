@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
 import DecisionCanvas from './DecisionCanvas.vue'
+import { completedArchiveIds } from './archive'
 import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock } from './graph'
 import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport } from './graph'
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
@@ -19,6 +20,7 @@ const props = defineProps<{
 const state = props.model.state
 const treeId = ref('')
 const decisionView = ref(false)
+const showArchived = ref(false)
 const decisionGlobal = ref(false)
 const decisionSession = ref(0)
 function showDecision(global: boolean) { decisionGlobal.value = global; decisionView.value = true; decisionSession.value++ }
@@ -61,6 +63,13 @@ const pending = computed(() => tree.value && member.value
   : { hard: [], soft: [] })
 const aggregates = computed(() => aggregateTasks(state.documents))
 const progress = computed(() => aggregates.value[selected.value])
+const archived = computed(() => tree.value ? completedArchiveIds(tree.value, id =>
+  state.documents[id]?.missing ? undefined : aggregates.value[id]?.status) : new Set<string>())
+const selectedArchived = computed(() => archived.value.has(selected.value))
+watch([showArchived, archived], ([visible, hidden]) => {
+  if (!visible && hidden.has(selected.value)) selectNode('')
+  if (!visible && edge.value && (hidden.has(edge.value.source) || hidden.has(edge.value.target))) selectEdge('')
+})
 const deadlocked = computed(() => !!tree.value && hasExecutionDeadlock(tree.value))
 const incoming = computed(() => tree.value?.edges.filter(item => item.target === selected.value) ?? [])
 const outgoing = computed(() => tree.value?.edges.filter(item => item.source === selected.value) ?? [])
@@ -79,6 +88,7 @@ function selectTree(id: string) {
   if (treeMenu.value) treeMenu.value.open = false
   if (treeId.value === id) return
   treeId.value = id
+  showArchived.value = false
   selectNode('')
   notice.value = ''
 }
@@ -344,6 +354,17 @@ function updateStatus(status: TaskStatus) {
   void run(() => props.model.changeStatus(treeId.value, selected.value, status))
 }
 
+function toggleArchive() {
+  const requestedTree = treeId.value
+  const id = selected.value
+  const hide = !selectedArchived.value
+  void run(async () => {
+    await props.model.changeArchived(requestedTree, id, hide)
+    if (hide && !showArchived.value && requestedTree === treeId.value && id === selected.value) selectNode('')
+    notice.value = hide ? '已在当前任务树归档。任务状态、进度与依赖不变。' : '已取消归档。'
+  })
+}
+
 function setEdgeKind(kind: DependencyKind) {
   void run(() => props.model.setEdgeKind(treeId.value, selectedEdge.value, kind))
 }
@@ -438,6 +459,7 @@ function confirmRemoval() {
               <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, true)">全部折叠</button>
               <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, false)">全部展开</button>
               <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="layout">重新布局</button>
+              <button v-if="archived.size" class="tt-btn" :aria-pressed="showArchived" @click="showArchived = !showArchived">{{ showArchived ? '隐藏已归档' : '显示已归档' }}（{{ archived.size }}）</button>
             </div>
             <div v-if="member" class="tt-focus-chip">
               <span>焦点</span>
@@ -445,13 +467,16 @@ function confirmRemoval() {
               <button class="tt-btn tt-icon-btn" aria-label="退出焦点" title="退出焦点（Esc）" @click="selectNode('')">×</button>
             </div>
             <TaskCanvas :key="tree.id" ref="canvas" :tree="tree" :documents="state.documents"
-              :selected="selected" :selected-edge="selectedEdge" :mobile="mobile"
+              :selected="selected" :selected-edge="selectedEdge" :mobile="mobile" :archived="archived" :show-archived="showArchived"
               @select="selectNode" @select-edge="selectEdge" @open="open" @connect="connect"
               @move="move" @move-many="moveMany" @collapse="collapse" @viewport="saveViewport" />
             <div class="tt-empty tt-graph-empty" v-if="!tree.nodes.length">
               <span aria-hidden="true" class="tt-empty-icon">◇</span>
               <h2>添加第一个任务</h2>
               <p>在思源文档树中右键文档，选择「加入任务树」。</p>
+            </div>
+            <div v-else-if="!showArchived && archived.size === tree.nodes.length" class="tt-empty tt-graph-empty">
+              <h2>这棵树的任务已全部归档</h2>
             </div>
             <span v-else class="tt-legend">容器表示组成 · 从节点右侧连接到后续节点左侧建立依赖 · 双击打开文档</span>
           </div>
@@ -470,6 +495,10 @@ function confirmRemoval() {
                   <button v-for="status in statuses" :key="status" class="tt-btn" :aria-pressed="doc.status === status"
                     :disabled="busy || doc.status === status || (status !== 'todo' && !!pending.hard.length)"
                     @click="updateStatus(status)">{{ statusLabels[status] }}</button>
+                </div>
+                <div v-if="progress?.status === 'done' || selectedArchived" class="tt-archive-actions">
+                  <span v-if="selectedArchived" class="tt-hint">已在当前树归档</span>
+                  <button class="tt-btn" :disabled="busy || !!state.workspace.readOnlyReason" @click="toggleArchive">{{ selectedArchived ? '取消归档' : '归档到当前树' }}</button>
                 </div>
                 <p class="tt-hint" v-if="pending.hard.length">存在未完成的硬依赖<span v-if="doc.status !== 'todo'">，当前执行状态与依赖约束冲突</span>。</p>
                 <p class="tt-hint" v-else-if="pending.soft.length">有尚未完成的软依赖，仍可推进任务。</p>
@@ -578,7 +607,7 @@ function confirmRemoval() {
       <template v-else-if="mode === 'remove-node' || mode === 'delete-tree'">
         <p>{{ mode === 'delete-tree' ? `将删除「${deletingTree?.name ?? ''}」及其连线。` :
           '从当前树移除此任务及其自动加入的子任务。单独加入这棵树的子任务会保留。' }}</p>
-        <p>退出最后一棵任务树的任务会从任务总库删除，思源文档会保留。</p>
+        <p>这不会删除思源文档。独立任务退出最后一棵树后通常会从总库移除；仍参与父任务进度的子任务会保留。</p>
         <button class="tt-btn tt-danger" :disabled="busy" @click="confirmRemoval">确认{{ mode === 'delete-tree' ? '删除' : '移除' }}</button>
       </template>
     </dialog>

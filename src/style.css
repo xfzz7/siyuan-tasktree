@@ -420,3 +420,5 @@
 .tt-decision-label.is-suppressed { visibility:hidden; }
 .tt-decision-point:hover .tt-decision-label, .tt-decision-point:focus-visible .tt-decision-label { visibility:visible; z-index:5; }
 .tt-decision-legend { color:var(--tt-muted); font-size:11px; }
+
+.tt-archive-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }

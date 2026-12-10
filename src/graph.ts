@@ -41,6 +41,8 @@ export interface TaskTree {
   // Keys are parent:child, independent of the dependency arrow.
   childKinds?: Record<string, DependencyKind>
   excluded?: string[]
+  // Native, per-tree presentation setting for completed tasks.
+  archived?: string[]
   // Last known hierarchy for unavailable automatic documents; never treated as live document data.
   missingDocuments?: TaskDocument[]
   hiddenEdgeCount?: number

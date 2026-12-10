@@ -8,12 +8,15 @@ import type { Point, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
 import { urgency } from './execution'
+import { withoutArchived } from './archive'
 
 const props = defineProps<{
   tree: TaskTree
   documents: Record<string, TaskDocument>
   selected: string
   selectedEdge: string
+  archived: ReadonlySet<string>
+  showArchived: boolean
   mobile?: boolean
 }>()
 const emit = defineEmits<{
@@ -57,7 +60,8 @@ const focusNeighbors = computed(() => {
   return neighbors
 })
 
-const projection = computed(() => projectCanvas(props.tree))
+const visualTree = computed(() => props.showArchived ? props.tree : withoutArchived(props.tree, props.archived))
+const projection = computed(() => projectCanvas(visualTree.value))
 const aggregates = computed(() => aggregateTasks(props.documents))
 
 const incomingNodes = computed<GraphNode[]>(() => projection.value.visible.map(node => {
@@ -80,6 +84,7 @@ const incomingNodes = computed<GraphNode[]>(() => projection.value.visible.map(n
     const hints = [doc.attributes?.importance && `重要性${doc.attributes.importance}`, level === 'overdue' ? '逾期' : level === 'urgent' ? '临近截止' : ''].filter(Boolean)
     if (hints.length) state.label += ` · ${hints.join(' · ')}`
   }
+  if (props.archived.has(node.docId)) state.label += ' · 已归档'
   let focus: NodeAppearance['focus']
   if (props.selected) {
     focus = props.selected === node.docId ? 'active' : focusNeighbors.value.has(node.docId) ? 'related' : 'quiet'
@@ -170,7 +175,8 @@ function selectFromKeyboard(event: KeyboardEvent) {
 }
 
 function stopDrag({ node }: NodeDragEvent) {
-  const old = projection.value.boxes.get(node.id)!
+  const old = projection.value.boxes.get(node.id)
+  if (!old) { dragging.value = false; return }
   const parentId = projection.value.parent.get(node.id)
   const parent = parentId ? projection.value.boxes.get(parentId) : undefined
   const dx = node.position.x + (parent?.x ?? 0) - old.x

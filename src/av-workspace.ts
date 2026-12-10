@@ -67,7 +67,7 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
     if (byTree.has(id)) throw new Error('TaskTree 数据库中存在重复的任务树 ID。')
     treeIDs.set(row.id, id)
     treeRows.set(id, row)
-    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])] })
+    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])], archived: [...(schema.archived?.[id] ?? [])] })
   }
   for (const row of allTaskRows.values()) {
     const block = row.cells.get(taskPrimary)?.block
@@ -335,7 +335,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     const removed = [...current.treeRows].filter(([id]) => !keepTrees.has(id)).map(([, row]) => row.id)
     if (removed.length) operations.push(removeRows(schema.trees, removed))
   }
-  return { operations, statuses, statusChanges }
+  return { operations, statuses, statusChanges, effective, treeRows }
 }
 
 export function avWorkspace(plugin: string) {
@@ -641,13 +641,35 @@ export function avWorkspace(plugin: string) {
     const existingTaskRows = [...current.tasks.values()].filter(row => rowIDs.has(row.id)).map(row => row.id)
     if (existingTaskRows.length) operations.push(removeRows(schema.tasks, existingTaskRows))
     pruneDeletedDocuments(workspace, deleted)
-    const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length).map(tree => [tree.id, tree.excluded!]))
-    const nextSchema = { ...schema, excluded }
-    if (JSON.stringify(schema.excluded ?? {}) !== JSON.stringify(excluded)) operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
+    const excluded = treeSetting(workspace, 'excluded')
+    const archived = treeSetting(workspace, 'archived')
+    const attributesChanged = !sameTreeSetting(schema.excluded, excluded) || !sameTreeSetting(schema.archived, archived)
+    const nextSchema = attributesChanged ? { ...schema, excluded, archived } : schema
+    if (attributesChanged) {
+      await assertCurrentSchema()
+      operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
+    }
     await transaction(operations)
     schema = nextSchema
     current = readWorkspace(schema, await snapshot(schema), {})
     return deleted
+  }
+
+  function treeSetting(workspace: Workspace, key: 'excluded' | 'archived') {
+    return Object.fromEntries(workspace.trees.filter(tree => tree[key]?.length)
+      .map(tree => [tree.id, [...new Set(tree[key])].sort()] as const).sort(([a], [b]) => a.localeCompare(b)))
+  }
+
+  function sameTreeSetting(a: Schema['archived'], b: Schema['archived']) {
+    const keys = new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])
+    return [...keys].every(id => sameSet(a?.[id] ?? [], b?.[id] ?? []))
+  }
+
+  async function assertCurrentSchema() {
+    const latest = await readSchema(schema.docID)
+    if (JSON.stringify(latest) !== JSON.stringify(schema)) {
+      throw new Error('TaskTree 配置在同步期间发生变化；已保留修改，请刷新后重试。')
+    }
   }
 
   function hydrateDocuments(docs: Documents, statuses = current.statuses) {
@@ -690,16 +712,19 @@ export function avWorkspace(plugin: string) {
       }
       const deleted = await cleanupDeleted(workspace, docs)
       for (const id of deleted) docs.delete(id)
-      const { operations, statuses } = planUpdates(schema, current, workspace, docs, writeSources, false)
-      let nextSchema = schema
-      if (writeSources) {
-        const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length)
-          .map(tree => [tree.id, tree.excluded!]))
-        if (JSON.stringify(schema.excluded ?? {}) !== JSON.stringify(excluded)) {
-          nextSchema = { ...schema, excluded }
-          operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
-        }
+      const { operations, statuses, effective, treeRows } = planUpdates(schema, current, workspace, docs, writeSources, false)
+      // Reopening from any tree or from the native task list removes the
+      // archive flag after a trusted read, including for a reopened aggregate.
+      for (const tree of workspace.trees) if (tree.archived?.length) {
+        const treeItem = treeRows.get(tree.id)?.id
+        tree.archived = [...new Set(tree.archived)].filter(id =>
+          docs.has(id) && statuses.get(id) === 'done' && treeItem && effective.get(id)?.includes(treeItem))
       }
+      const archived = treeSetting(workspace, 'archived')
+      const excluded = writeSources ? treeSetting(workspace, 'excluded') : schema.excluded
+      const attributesChanged = !sameTreeSetting(schema.excluded, excluded) || !sameTreeSetting(schema.archived, archived)
+      const nextSchema = attributesChanged ? { ...schema, excluded, archived } : schema
+      if (attributesChanged) operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
       const beforeWrite = await documentValidity([...docs.keys()])
       if ([...beforeWrite.values()].some(state => state !== 'exists')) {
         throw new Error('任务文档在同步期间发生变化，请刷新后重试。')
@@ -708,8 +733,15 @@ export function avWorkspace(plugin: string) {
       if (businessFingerprint(schema, latest) !== businessFingerprint(schema, current)) {
         throw new Error('原生任务或依赖在同步期间发生变化；已保留修改，请刷新后重试。')
       }
+      if (attributesChanged) await assertCurrentSchema()
       await transaction(operations)
-      schema = nextSchema
+      if (attributesChanged) {
+        const checked = await readSchema(schema.docID)
+        if (!sameTreeSetting(checked.archived, archived) || !sameTreeSetting(checked.excluded, excluded)) {
+          throw new Error('TaskTree 归档或排除规则写入未能确认，请刷新后重试。')
+        }
+        schema = checked
+      }
       if (operations.length) current = readWorkspace(schema, await snapshot(schema), {})
       hydrateDocuments(docs, statuses)
       for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {

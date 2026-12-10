@@ -29,6 +29,7 @@ interface Schema {
   edgeDocuments?: { source: string; target: string }
   recovering?: boolean
   excluded?: Record<string, string[]>
+  archived?: Record<string, string[]>
   taskFields?: TaskFields
   defaultViews?: Record<'board' | 'list' | 'calendar', { id: string; done: boolean; created?: boolean }>
   tasks: DatabaseRef & { document: string; status: string; explicit: string; effective: string }
@@ -76,9 +77,12 @@ export function parseSchema(docID: string, raw: string) {
     new Set(Object.values(schema.taskFields)).size !== Object.keys(schema.taskFields).length)) {
     throw new Error('TaskTree 任务属性字段配置无效。')
   }
-  if (schema.excluded !== undefined && (typeof schema.excluded !== 'object' || schema.excluded === null || Array.isArray(schema.excluded) ||
-    Object.entries(schema.excluded).some(([id, docs]) => !id || !Array.isArray(docs) || docs.some(doc => typeof doc !== 'string' || !idPattern.test(doc))))) {
-    throw new Error('TaskTree 排除规则配置无效。')
+  for (const key of ['excluded', 'archived'] as const) {
+    const map = schema[key]
+    if (map !== undefined && (typeof map !== 'object' || map === null || Array.isArray(map) ||
+      Object.entries(map).some(([id, docs]) => !id || !Array.isArray(docs) || docs.some(doc => typeof doc !== 'string' || !idPattern.test(doc))))) {
+      throw new Error(key === 'archived' ? 'TaskTree 归档规则配置无效。' : 'TaskTree 排除规则配置无效。')
+    }
   }
   if (schema.version !== 1 || schema.docID !== docID || typeof schema.ready !== 'boolean' ||
     (schema.recovering !== undefined && typeof schema.recovering !== 'boolean') ||
