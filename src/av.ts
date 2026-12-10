@@ -20,6 +20,8 @@ export interface Cell {
   mSelect?: { content: string; color: string }[]
   relation?: { blockIDs: string[] }
   checkbox?: { checked: boolean }
+  date?: { content: number; isNotEmpty: boolean; hasEndDate: boolean; isNotTime: boolean; content2: number; isNotEmpty2: boolean }
+  number?: { content: number; isNotEmpty: boolean; format?: string }
 }
 
 export interface Field {
@@ -33,9 +35,13 @@ export interface Database {
   views: {
     id: string
     name: string
+    type?: string
     pageSize: number
     hideAttrViewName?: boolean
     table?: { columns: { id: string; width?: string; hidden?: boolean; pin?: boolean; wrap?: boolean; align?: string }[] }
+    list?: { columns?: { id: string; hidden?: boolean }[] }
+    calendar?: { columns?: { id: string; hidden?: boolean }[]; settings?: { dateKeyID?: string; weekStart?: number } }
+    kanban?: { fields?: { id: string; hidden?: boolean }[] }
     sorts?: unknown[]
     group?: unknown
     filters?: { column?: string; filters?: unknown[] }[]
@@ -46,7 +52,7 @@ export interface Database {
 export interface Column {
   id: string
   name: string
-  type: 'text' | 'select' | 'relation' | 'checkbox' | 'rollup'
+  type: 'text' | 'select' | 'relation' | 'checkbox' | 'rollup' | 'date' | 'number'
   options?: Option[]
   target?: string
   rollup?: { relation: string; field: string }

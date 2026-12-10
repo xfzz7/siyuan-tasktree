@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+
+// This script creates a notebook and modifies database views. Never point it
+// at a real workspace: the empty-workspace check is deliberate.
+if (process.env.TASKTREE_NATIVE_VIEWS_TEST !== '1' || !process.env.TASKTREE_TEST_ORIGIN) throw Error('Set TASKTREE_NATIVE_VIEWS_TEST=1 and TASKTREE_TEST_ORIGIN to a fresh disposable SiYuan instance.')
+const origin = new URL(process.env.TASKTREE_TEST_ORIGIN)
+if (!['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)) throw Error('Only a local disposable instance is supported.')
+const fetch0 = globalThis.fetch
+globalThis.fetch = (url, options) => fetch0(new URL(url, origin), options)
+async function api(path, data = {}) {
+  for (let i = 0; i < 80; i++) {
+    const response = await fetch('/api/' + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
+    const result = await response.json()
+    if (!result.code) return result.data
+    if (result.data?.reason !== 'indexUnavailable') throw Error(path + ': ' + JSON.stringify(result))
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw Error('Index unavailable: ' + path)
+}
+const notebooks = await api('notebook/lsNotebooks')
+assert.equal(notebooks.notebooks.length, 0, 'test requires a fresh workspace')
+const directory = await mkdtemp(join(tmpdir(), 'tasktree-native-views-'))
+try {
+  const bundle = join(directory, 'adapter.mjs')
+  await build({ stdin: { contents: "export { avWorkspace } from './src/av-workspace.ts'; export { readTreeDocuments } from './src/siyuan.ts'", resolveDir: resolve('.') }, outfile: bundle, bundle: true, platform: 'node', format: 'esm', logLevel: 'silent' })
+  const { avWorkspace, readTreeDocuments } = await import(pathToFileURL(bundle).href)
+  const storage = avWorkspace('siyuan-tasktree')
+  storage.requestInitialization()
+  const workspace = await storage.load()
+  const attrs = await api('attr/getBlockAttrs', { id: storage.dashboardID() })
+  const schema = JSON.parse(attrs['custom-tasktree-databases'])
+  const database = () => api('av/getAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID }).then(result => result.av)
+  let av = await database()
+  assert.equal(av.views.find(view => view.type === 'table')?.name, '任务清单')
+  for (const [key, name, type] of [['board', '执行看板', 'kanban'], ['list', '下一步行动', 'list'], ['calendar', '任务计划', 'calendar']]) {
+    const view = av.views.find(view => view.id === schema.defaultViews[key].id)
+    assert.equal(view?.name, name); assert.equal(view?.type, type); assert.equal(schema.defaultViews[key].done, true)
+  }
+  assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).group.field, schema.taskFields.board)
+  assert.equal(av.views.find(view => view.id === schema.defaultViews.calendar.id).calendar.settings.dateKeyID, schema.taskFields.scheduled)
+  const list = av.views.find(view => view.id === schema.defaultViews.list.id)
+  assert.equal(list.sorts.length, 3); assert.equal(list.filters[0].filters.length, 2)
+  const rendered = await api('av/renderAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID, viewID: list.id, page: 1, pageSize: 50 })
+  for (const id of [schema.tasks.effective, schema.taskFields.importance, schema.taskFields.due, schema.taskFields.duration]) assert.equal(rendered.view.columns.find(column => column.id === id).hidden, false)
+  const book = (await api('notebook/createNotebook', { name: 'TaskTree integration fixture' })).notebook.id
+  const first = await api('filetree/createDocWithMd', { notebook: book, path: '/A', markdown: 'A' })
+  const second = await api('filetree/createDocWithMd', { notebook: book, path: '/B', markdown: 'B' })
+  for (let i = 0; i < 80; i++) { if ((await api('query/sql', { stmt: `SELECT id FROM blocks WHERE id IN ('${first}','${second}')` }))?.length === 2) break; await new Promise(resolve => setTimeout(resolve, 100)) }
+  workspace.trees.push({ id: '20261208120000-abcdefg', name: 'Test', nodes: [first, second].map(docId => ({ docId, title: docId, x: 0, y: 0 })), edges: [{ source: first, target: second, kind: 'hard' }] })
+  let docs = await readTreeDocuments([first, second]); await storage.sync(workspace, docs, true)
+  const actionable = await api('av/renderAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID, viewID: list.id, page: 1, pageSize: 50 })
+  assert.equal(actionable.view.rows.length, 1, 'only the unblocked leaf should be shown')
+  av = await database()
+  const boardCell = av.keyValues.find(field => field.key.id === schema.taskFields.board).values.find(value => value.mSelect?.[0]?.content === '被阻塞')
+  assert.ok(boardCell)
+  await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'updateAttrViewCell', ...schema.tasks, keyID: schema.taskFields.board, rowID: boardCell.blockID, id: boardCell.id, data: { type: 'select', mSelect: [{ content: '进行中', color: '3' }] } }] }] })
+  const refreshed = await storage.load(); docs = await readTreeDocuments([first, second]); await storage.sync(refreshed, docs, false)
+  av = await database(); assert.equal(av.keyValues.find(field => field.key.id === schema.taskFields.board).values.find(value => value.blockID === boardCell.blockID).mSelect[0].content, '被阻塞')
+  await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'removeAttrViewView', ...schema.tasks, id: schema.defaultViews.list.id }, { action: 'setAttrViewViewName', ...schema.tasks, id: schema.defaultViews.board.id, data: '我的看板' }] }] })
+  await storage.load(); av = await database(); assert.equal(av.views.some(view => view.id === schema.defaultViews.list.id), false); assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).name, '我的看板')
+  console.log('PASS native views: empty initialization, layouts, filters, sorting, calendar, field visibility, derived drag correction, user deletion and rename')
+} finally { await rm(directory, { recursive: true, force: true }) }

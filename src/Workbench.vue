@@ -7,6 +7,7 @@ import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewpor
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
 import { nodeID } from './av'
 import type { TaskWorkspace } from './workspace'
+import { executionByTree } from './execution'
 
 const props = defineProps<{
   model: TaskWorkspace
@@ -59,6 +60,7 @@ const deadlocked = computed(() => !!tree.value && hasExecutionDeadlock(tree.valu
 const incoming = computed(() => tree.value?.edges.filter(item => item.target === selected.value) ?? [])
 const outgoing = computed(() => tree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
+const execution = computed(() => executionByTree(state.workspace.trees, state.documents)[selected.value])
 const completed = computed(() => tree.value?.nodes.filter(node => state.documents[node.docId]?.status === 'done').length ?? 0)
 const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成' }
 const statuses: TaskStatus[] = ['todo', 'doing', 'done']
@@ -320,6 +322,14 @@ function open(id: string) {
   if (state.documents[id] && !state.documents[id].missing) props.openDocument(id)
 }
 
+function dateText(timestamp: number | undefined, hasTime = false) {
+  if (timestamp === undefined) return ''
+  const date = new Date(timestamp)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return hasTime ? `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}` : day
+}
+
 function updateStatus(status: TaskStatus) {
   void run(() => props.model.changeStatus(treeId.value, selected.value, status))
 }
@@ -450,6 +460,14 @@ function confirmRemoval() {
                 </div>
                 <p class="tt-hint" v-if="pending.hard.length">存在未完成的硬依赖<span v-if="doc.status !== 'todo'">，当前执行状态与依赖约束冲突</span>。</p>
                 <p class="tt-hint" v-else-if="pending.soft.length">有尚未完成的软依赖，仍可推进任务。</p>
+                <h3>任务属性</h3>
+                <p v-if="doc.attributes?.importance" class="tt-hint">重要性：{{ doc.attributes.importance }}</p>
+                <p v-if="doc.attributes?.scheduled" class="tt-hint">计划：{{ dateText(doc.attributes.scheduled.timestamp, doc.attributes.scheduled.hasTime) }}<template v-if="doc.attributes.scheduled.end !== undefined"> 至 {{ dateText(doc.attributes.scheduled.end, doc.attributes.scheduled.hasTime) }}</template></p>
+                <p v-if="doc.attributes?.due" class="tt-hint">截止：{{ dateText(doc.attributes.due.timestamp, doc.attributes.due.hasTime) }}</p>
+                <p v-if="doc.attributes?.duration !== undefined" class="tt-hint">预计耗时：{{ doc.attributes.duration >= 60 && doc.attributes.duration % 60 === 0 ? `${doc.attributes.duration / 60} 小时` : `${doc.attributes.duration} 分钟` }}</p>
+                <button class="tt-btn" @click="openDocument(model.dashboardID())">在任务清单中编辑 ↗</button>
+                <p class="tt-hint">全局：{{ execution?.global.status === 'blocked' ? '被阻塞' : execution?.global.status === 'executable' ? '可执行' : '不适用' }}</p>
+                <p v-for="blocker in execution?.global.blockers" :key="blocker.treeId + blocker.taskId" class="tt-hint">{{ blocker.treeName }}：{{ blocker.taskTitle }}</p>
               </template>
               <template v-else>
                 <p class="tt-hint">文档可能已删除，或笔记本暂未打开。可刷新文档，或替换节点并保留连线。</p>

@@ -10,6 +10,7 @@ export interface TaskDocument {
   status: TaskStatus
   ancestors?: string[]
   missing?: true
+  attributes?: import('./task-attributes').TaskAttributes
 }
 
 export interface Member extends Point {

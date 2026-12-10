@@ -1,12 +1,16 @@
 import { insertRows, nodeID, primary, readDatabase, relationCell, removeRows, rows, selectCell, textCell, transaction, updateCell, checkboxCell } from './av'
 import type { Cell, DatabaseRef, Operation, Row } from './av'
-import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, readOption, readSchema, saveSchema, schemaAttrs, sourceOptions, statusOptions } from './av-schema'
+import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, schemaAttrs, sourceOptions, statusOptions } from './av-schema'
 import type { Schema } from './av-schema'
 import { formatDashboard } from './av-dashboard'
 import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { documentValidity, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
 import { pruneDeletedDocuments } from './deleted-documents'
+import { attributeCell, readTaskAttributes } from './task-attributes'
+import type { TaskAttributes } from './task-attributes'
+import { boardStatus, executionByTree, urgency } from './execution'
+import { initializeDefaultViews } from './native-views'
 
 type Origin = keyof typeof sourceOptions
 type StoredEdge = Dependency & { tree: string; origin: Origin }
@@ -233,6 +237,34 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[aggregate.status]))
     statuses.set(id, aggregate.status)
   }
+  if (schema.taskFields) {
+    const fields = schema.taskFields
+    const projected = workspace.trees.map(tree => withSubtasks(tree, [...docs.values()]))
+    const execution = executionByTree(projected, input)
+    const aggregate = aggregateTasks(input)
+    const executionOptions = { executable: { name: '可执行', color: '4' }, blocked: { name: '被阻塞', color: '6' }, 'not-applicable': { name: '不适用', color: '1' } }
+    const urgencyOptions = { overdue: { name: '逾期', color: '6' }, urgent: { name: '紧急', color: '5' }, approaching: { name: '临近', color: '3' }, later: { name: '暂不紧急', color: '1' } }
+    for (const [id, row] of taskRows) {
+      // Rows without an effective tree must not retain a stale executable flag.
+      const result = execution[id]?.global ?? { status: 'not-applicable' as const, blockers: [] }
+      const desired = executionOptions[result.status]
+      if (option(row, fields.execution) !== desired.name) set(schema.tasks, row, fields.execution, selectCell(desired))
+      if (fields.board) {
+        const name = boardStatus(statuses.get(id) ?? 'todo', result.status)
+        const colors = { 已完成: '1', 被阻塞: '6', 进行中: '3', 可开始: '4' }
+        const board = name ? { name, color: colors[name] } : undefined
+        if (option(row, fields.board) !== board?.name) set(schema.tasks, row, fields.board, board ? selectCell(board) : { type: 'select', mSelect: [] })
+      }
+      const reasons = result.blockers.map(item => `${item.treeName}：${item.taskTitle}`).join('；')
+      if (text(row, fields.blockers) !== reasons) set(schema.tasks, row, fields.blockers, textCell(reasons))
+      const due = readTaskAttributes(row, fields).due
+      const level = urgency(due && { timestamp: due.end ?? due.timestamp, hasTime: due.hasTime })
+      const choice = level === 'unset' ? undefined : urgencyOptions[level]
+      if (option(row, fields.urgency) !== choice?.name) set(schema.tasks, row, fields.urgency, choice ? selectCell(choice) : { type: 'select', mSelect: [] })
+      const composite = !!aggregate[id]?.composite
+      if (Boolean(row.cells.get(fields.composite)?.checkbox?.checked) !== composite) set(schema.tasks, row, fields.composite, checkboxCell(composite))
+    }
+  }
   for (const [id, row] of taskRows) {
     if (writeSources) {
       const unrecognized = relation(row, schema.tasks.explicit).filter(item => !knownTreeItems.has(item))
@@ -298,6 +330,7 @@ export function avWorkspace(plugin: string) {
   let legacyReported = false
   let initializeRequested = false
   let orphanReported = false
+  let viewWarningShown = false
 
   async function ensureEdgeDocumentFields() {
     // Persist IDs before creating fields so interruption can retry the same IDs.
@@ -426,8 +459,10 @@ export function avWorkspace(plugin: string) {
       // be recreated from a stale backup.
       await snapshot(schema)
       await ensureEdgeDocumentFields()
+      schema = await migrateTaskFields(schema)
       await migrateLegacyFiles()
       await prepareDashboard()
+      await prepareViews()
       return
     }
     const files = await readDirectory('/data/storage/av')
@@ -482,7 +517,25 @@ export function avWorkspace(plugin: string) {
     schema = await readSchema(schema.docID)
     if (!schema.ready || !schema.legacyTreesMigrated) throw new Error('历史任务树迁移标记回读失败；旧文件已保留。')
     await migrateLegacyFiles()
+    schema = await migrateTaskFields(schema)
     await prepareDashboard()
+    await prepareViews()
+  }
+
+  async function prepareViews() {
+    try {
+      schema = await initializeDefaultViews(schema)
+      viewWarningShown = false
+    } catch (error) {
+      // View initialization must not prevent task synchronization. Its
+      // persisted IDs and incomplete steps are retried on the next refresh.
+      console.warn('TaskTree 默认视图初始化尚未完成。', error)
+      if (!viewWarningShown) {
+        viewWarningShown = true
+        await request('notification/pushMsg', { msg: 'TaskTree 默认视图初始化未完成，请检查控制台；稍后会自动重试。', timeout: 8000 }).catch(() => undefined)
+      }
+      schema = await readSchema(schema.docID)
+    }
   }
 
   async function prepareDashboard() {
@@ -588,6 +641,10 @@ export function avWorkspace(plugin: string) {
       schema = nextSchema
       if (operations.length) current = readWorkspace(schema, await snapshot(schema), {})
       for (const doc of docs.values()) doc.status = statuses.get(doc.id) ?? 'todo'
+      for (const doc of docs.values()) {
+        const row = current.tasks.get(doc.id)
+        if (row && schema.taskFields) doc.attributes = readTaskAttributes(row, schema.taskFields)
+      }
       for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {
         doc.status = statuses.get(doc.id) ?? doc.status
       }
@@ -597,6 +654,15 @@ export function avWorkspace(plugin: string) {
       if (!task) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
       await transaction([updateCell(schema.tasks, task, schema.tasks.status, selectCell(statusOptions[status]))])
       current.statuses.set(id, status)
+    },
+    async setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
+      const data = await snapshot(schema)
+      const latest = readWorkspace(schema, data, {})
+      const row = latest.tasks.get(id)
+      if (!row || !schema.taskFields) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
+      const before = readTaskAttributes(row, schema.taskFields)[field]
+      if (JSON.stringify(before) === JSON.stringify(value)) return
+      await transaction([updateCell(schema.tasks, row, schema.taskFields[field], attributeCell(field, value))])
     },
   }
 }
