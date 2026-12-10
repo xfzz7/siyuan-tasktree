@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
 import { aggregateTasks, dependenciesFor, edgeId } from './graph'
@@ -9,6 +9,9 @@ import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
 import { urgency } from './execution'
 import { withoutArchived } from './archive'
+import DecisionAxes from './DecisionAxes.vue'
+import { matrixFrame } from './decision-view'
+import type { DecisionView } from './decision-view'
 
 const props = defineProps<{
   tree: TaskTree
@@ -18,9 +21,12 @@ const props = defineProps<{
   archived: ReadonlySet<string>
   showArchived: boolean
   mobile?: boolean
+  matrix?: DecisionView
+  matrixKey: string
 }>()
 const emit = defineEmits<{
   select: [id: string]
+  cluster: [ids: string[]]
   selectEdge: [id: string]
   open: [id: string]
   connect: [connection: Connection]
@@ -42,12 +48,37 @@ interface NodeAppearance {
   count: string
   width: number
   height: number
+  groupIds?: string[]
+  labelVisible?: boolean
+  lifted?: boolean
 }
 type GraphNode = Node<NodeAppearance>
 const nodes = ref<GraphNode[]>([])
 const dragging = ref(false)
 const connecting = ref(false)
 let flow: VueFlowStore | undefined
+const zoomLevel = ref(1)
+const viewports = new Map<string, Viewport>()
+const layoutKey = computed(() => props.matrix ? `matrix:${props.matrixKey}` : `tree:${props.tree.id}`)
+let changingLayout = false
+watch(layoutKey, async (key, previous, onCleanup) => {
+  if (!flow) return
+  if (!changingLayout) viewports.set(previous, flow.getViewport())
+  changingLayout = true
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  await nextTick()
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  if (cancelled) return
+  const viewport = viewports.get(key) ?? (!props.matrix ? props.tree.viewport : undefined)
+  if (viewport) await flow.setViewport(viewport)
+  else await flow.fitView({ padding: .12, maxZoom: 1.1 })
+  if (!cancelled) changingLayout = false
+})
+function saveViewport(position: Viewport) {
+  zoomLevel.value = position.zoom
+  if (!changingLayout && !props.matrix) emit('viewport', position)
+}
 
 const focusNeighbors = computed(() => {
   const neighbors = new Set<string>()
@@ -64,7 +95,7 @@ const visualTree = computed(() => props.showArchived ? props.tree : withoutArchi
 const projection = computed(() => projectCanvas(visualTree.value))
 const aggregates = computed(() => aggregateTasks(props.documents))
 
-const incomingNodes = computed<GraphNode[]>(() => projection.value.visible.map(node => {
+const treeNodes = computed<GraphNode[]>(() => projection.value.visible.map(node => {
   const doc = props.documents[node.docId]
   const pending = dependenciesFor(props.tree, node.docId, props.documents, aggregates.value)
   const aggregate = aggregates.value[node.docId]
@@ -72,16 +103,16 @@ const incomingNodes = computed<GraphNode[]>(() => projection.value.visible.map(n
   const parentId = projection.value.parent.get(node.docId)
   const parentBox = parentId ? projection.value.boxes.get(parentId) : undefined
   const composite = !!aggregate?.composite || projection.value.children.has(node.docId)
-  let state = { label: '待办 · 可开始', tone: 'available', symbol: '◇' }
+  let state = { label: '待办', tone: 'available', symbol: '◇' }
   if (!doc || doc.missing) state = { label: '文档不可用', tone: 'missing', symbol: '×' }
   else if ((aggregate?.status ?? doc.status) === 'done') state = { label: pending.hard.length ? '已完成 · 存在依赖冲突' : '已完成', tone: 'done', symbol: '✓' }
-  else if (pending.hard.length) state = { label: (aggregate?.status ?? doc.status) === 'doing' ? '进行中 · 硬依赖冲突' : '待办 · 硬依赖待完成', tone: 'locked', symbol: '▣' }
+  else if (pending.hard.length) state = { label: (aggregate?.status ?? doc.status) === 'doing' ? '进行中 · 硬依赖冲突' : '待前置', tone: 'locked', symbol: '▣' }
   else if ((aggregate?.status ?? doc.status) === 'doing') state = { label: '进行中', tone: 'doing', symbol: '◐' }
   else if (pending.soft.length) state = { label: '有未完成的软依赖', tone: 'warn', symbol: '!' }
   if (doc && !doc.missing) {
     const due = doc.attributes?.due
     const level = urgency(due && { timestamp: due.end ?? due.timestamp, hasTime: due.hasTime })
-    const hints = [doc.attributes?.importance && `重要性${doc.attributes.importance}`, level === 'overdue' ? '逾期' : level === 'urgent' ? '临近截止' : ''].filter(Boolean)
+    const hints = level === 'overdue' ? ['逾期'] : level === 'urgent' ? ['临近截止'] : []
     if (hints.length) state.label += ` · ${hints.join(' · ')}`
   }
   if (props.archived.has(node.docId)) state.label += ' · 已归档'
@@ -100,11 +131,30 @@ const incomingNodes = computed<GraphNode[]>(() => projection.value.visible.map(n
   }
 }))
 
+const incomingNodes = computed<GraphNode[]>(() => {
+  if (!props.matrix) return treeNodes.value
+  const m = props.matrix
+  const blank: NodeAppearance = { title: '', label: '', tone: '', symbol: '', focus: undefined,
+    composite: false, collapsed: false, percent: 0, count: '', width: matrixFrame.width, height: matrixFrame.height }
+  return [
+    { id: '__matrix_axes', type: 'matrix-axes', position: { x: 0, y: 0 }, draggable: false, selectable: false, focusable: false, zIndex: -1,
+      style: { width: `${matrixFrame.width}px`, height: `${matrixFrame.height}px`, pointerEvents: 'none' }, data: blank },
+    ...m.groups.map(group => {
+      const id = group.ids[0], tone = m.tones[id], picked = group.ids.includes(props.selected)
+      const title = group.ids.length > 1 ? `${group.ids.length} 个任务` : props.documents[id]?.title ?? id
+      return { id: group.id, type: 'matrix-point', position: { x: group.x - 14, y: group.y - 14 },
+        draggable: false, connectable: false, selectable: false, zIndex: picked ? 5 : 2,
+        data: { ...blank, groupIds: group.ids, labelVisible: group.labelVisible, title, tone,
+          symbol: group.ids.length > 1 ? String(group.ids.length) : tone === 'done' ? '✓' : tone === 'locked' ? '▪' : tone === 'doing' ? '◐' : m.lifted.has(id) ? '↑' : '·',
+          focus: picked ? 'active' as const : undefined, width: 28, height: 28, lifted: m.lifted.has(id) } }
+    }),
+  ]
+})
 watch([incomingNodes, dragging], ([next, active]) => {
   if (!active) nodes.value = next
 }, { immediate: true })
 
-const edges = computed<Edge[]>(() => projection.value.edgeGroups.map(group => {
+const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group => {
   const actual = props.tree.edges.find(edge => edgeId(edge) === group.ids[0])!
   const proxy = group.ids.length > 1 || group.ids[0] !== `${group.source}:${group.target}`
   const satisfied = group.ids.every(id => {
@@ -128,6 +178,13 @@ const edges = computed<Edge[]>(() => projection.value.edgeGroups.map(group => {
   }
 }))
 
+const edges = computed<Edge[]>(() => props.matrix ? props.matrix.lines.map(e => {
+  const stroke = e.satisfied ? 'var(--tt-edge-done)' : e.kind === 'soft' ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
+  return { id: `matrix:${e.source}:${e.target}:${e.kind}`, source: e.source, target: e.target,
+    selectable: false, markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 15, height: 15 },
+    style: { stroke, strokeWidth: 1.5, opacity: .72, strokeDasharray: e.kind === 'soft' ? '4 4' : undefined } }
+}) : treeEdges.value)
+
 function borderPath(width: number, height: number) {
   const r = Math.min(12, width / 2, height / 2), x = width - 1, y = height - 1
   return `M ${width / 2} 1 H ${x-r} Q ${x} 1 ${x} ${1+r} V ${y-r} Q ${x} ${y} ${x-r} ${y} H ${1+r} Q 1 ${y} 1 ${y-r} V ${1+r} Q 1 1 ${1+r} 1 Z`
@@ -141,14 +198,15 @@ watch(() => props.selected, (id, _previous, onCleanup) => {
 
 function keepFocusInView(id: string) {
   const pane = flow?.vueFlowRef.value
-  const element = pane?.querySelector(`.vue-flow__node[data-id="${CSS.escape(id)}"]`)
+  const group = props.matrix?.groups.find(entry => entry.ids.includes(id))
+  const element = pane?.querySelector(`.vue-flow__node[data-id="${CSS.escape(group?.id ?? id)}"]`)
   if (!flow || !pane || !element) return
 
   const bounds = pane.getBoundingClientRect()
   const card = element.getBoundingClientRect()
   const panel = pane.closest('.tt-body')?.querySelector('.tt-detail')?.getBoundingClientRect()
   const right = Math.min(bounds.right, panel?.left ?? bounds.right)
-  const margin = 24
+  const margin = props.matrix ? 42 : 24
   if (right - bounds.left < card.width + margin * 2 || bounds.height < card.height + margin * 2) return
   const dx = Math.max(bounds.left + margin - card.left, 0) - Math.max(card.right - right + margin, 0)
   const dy = Math.max(bounds.top + margin - card.top, 0) - Math.max(card.bottom - bounds.bottom + margin, 0)
@@ -162,7 +220,7 @@ function selectFromClick({ node, event }: NodeMouseEvent) {
   if (event.target instanceof Element) {
     event.target.closest<HTMLElement>('.vue-flow__node')?.focus({ preventScroll: true })
   }
-  emit('select', node.id)
+  chooseNode(node.id)
 }
 
 function selectFromKeyboard(event: KeyboardEvent) {
@@ -170,10 +228,22 @@ function selectFromKeyboard(event: KeyboardEvent) {
   const id = event.target.dataset.id
   if (id) {
     event.preventDefault()
-    emit('select', id)
+    chooseNode(id)
   }
 }
 
+function chooseNode(id: string) {
+  if (!props.matrix) return emit('select', id)
+  const group = props.matrix.groups.find(point => point.id === id)
+  if (!group) return
+  if (group.ids.length > 1) emit('cluster', group.ids)
+  else emit('select', group.ids[0])
+}
+function openNode(id: string) {
+  const group = props.matrix?.groups.find(point => point.id === id)
+  const task = props.matrix ? group?.ids.length === 1 ? group.ids[0] : undefined : id
+  if (task && !props.documents[task]?.missing) emit('open', task)
+}
 function stopDrag({ node }: NodeDragEvent) {
   const old = projection.value.boxes.get(node.id)
   if (!old) { dragging.value = false; return }
@@ -192,13 +262,13 @@ function stopDrag({ node }: NodeDragEvent) {
 }
 async function fit(padding = 0.14) {
   if (flow && await flow.fitView({ padding, maxZoom: 1.15, duration: 180 })) {
-    emit('viewport', flow.getViewport())
+    saveViewport(flow.getViewport())
   }
 }
 async function zoom(direction: 'in' | 'out') {
   if (!flow) return
   const changed = await (direction === 'in' ? flow.zoomIn() : flow.zoomOut())
-  if (changed) emit('viewport', flow.getViewport())
+  if (changed) saveViewport(flow.getViewport())
 }
 defineExpose({ fit })
 </script>
@@ -209,19 +279,31 @@ defineExpose({ fit })
     :default-viewport="mobile ? { x: 0, y: 0, zoom: 1 } : tree.viewport ?? { x: 72, y: 64, zoom: 1 }"
     :fit-view-on-init="true"
     :min-zoom="0.15" :max-zoom="2" :delete-key-code="null" :multi-selection-key-code="null"
-    :zoom-on-double-click="false" :edges-updatable="false"
+    :nodes-draggable="!matrix" :nodes-connectable="!matrix" :zoom-on-double-click="false" :edges-updatable="false"
     @init="store => flow = store"
     @connect="connection => emit('connect', connection)"
     @connect-start="connecting = true"
     @connect-end="connecting = false"
     @node-click="selectFromClick"
     @keydown.enter="selectFromKeyboard"
-    @node-double-click="({ node }) => { if (!documents[node.id]?.missing) emit('open', node.id) }"
-    @edge-click="({ edge }) => { if (!edge.id.startsWith('proxy:')) emit('selectEdge', edge.id) }"
+    @node-double-click="({ node }) => openNode(node.id)"
+    @edge-click="({ edge }) => { if (!matrix && !edge.id.startsWith('proxy:')) emit('selectEdge', edge.id) }"
     @pane-click="emit('select', '')"
     @node-drag-start="dragging = true"
     @node-drag-stop="stopDrag"
-    @move-end="({ flowTransform }) => emit('viewport', flowTransform)">
+    @move="({ flowTransform }) => zoomLevel = flowTransform.zoom"
+    @move-end="({ flowTransform }) => saveViewport(flowTransform)">
+    <template #node-matrix-axes><DecisionAxes /></template>
+    <template #node-matrix-point="{ id, data }">
+      <div class="tt-matrix-card" :data-tone="data.tone" :data-focus="data.focus"
+        :data-task-id="data.groupIds?.length === 1 ? data.groupIds[0] : undefined"
+        :title="data.title" :aria-label="data.title" role="button" tabindex="0"
+        @click.stop="chooseNode(id)" @keydown.enter.stop.prevent="chooseNode(id)" @keydown.space.stop.prevent="chooseNode(id)">
+        <Handle type="target" :position="Position.Left" /><span class="tt-matrix-dot">{{ data.symbol }}</span><Handle type="source" :position="Position.Right" />
+        <span v-if="data.groupIds?.length === 1" class="tt-matrix-label"
+          :class="{ 'is-quiet': zoomLevel < .54 || !data.labelVisible }">{{ data.title }}</span>
+      </div>
+    </template>
     <template #edge-task="edge"><TaskEdge v-bind="edge" /></template>
     <template #node-composite="{ id, data }">
       <article class="tt-composite" :class="{ 'is-collapsed': data.collapsed }" :data-focus="data.focus">
@@ -236,7 +318,7 @@ defineExpose({ fit })
             :aria-expanded="!data.collapsed" :title="data.collapsed ? '展开任务' : '折叠任务'" @click.stop="emit('collapse', id, !data.collapsed)">{{ data.collapsed ? '▸' : '▾' }}</button>
           <div class="tt-composite-title" :class="{ popover__block: data.tone !== 'missing' && !dragging && !connecting }" :data-id="id">
             <strong>{{ data.title }}</strong>
-            <small>{{ data.label }} · {{ Math.round(data.percent) }}% · {{ data.count }}</small>
+            <small>{{ data.label }} · {{ data.count }}</small>
           </div>
         </header>
         <Handle type="source" :position="Position.Right" title="拖动以建立依赖" />
@@ -257,7 +339,7 @@ defineExpose({ fit })
       </article>
     </template>
   </VueFlow>
-  <div class="tt-zoom" v-if="tree.nodes.length">
+  <div class="tt-zoom" v-if="tree.nodes.length || matrix">
     <button class="tt-btn" title="缩小" aria-label="缩小" @click="zoom('out')">−</button>
     <button class="tt-btn" title="放大" aria-label="放大" @click="zoom('in')">+</button>
     <button class="tt-btn" @click="fit()">适合画布</button>

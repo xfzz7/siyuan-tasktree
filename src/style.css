@@ -141,27 +141,6 @@
 .tt-progress { display: flex; align-items: center; gap: 9px; margin-top: 6px; color: var(--tt-muted); font-size: 12px; }
 .tt-progress progress { width: 75px; height: 6px; accent-color: var(--tt-accent); }
 .tt-actions, .tt-states { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.tt-canvas-actions { position: absolute; z-index: 2; top: 10px; right: 10px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.tt-focus-chip {
-  position: absolute;
-  z-index: 2;
-  top: 76px;
-  left: 14px;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  max-width: min(260px, 45%);
-  min-height: 31px;
-  padding-inline: 9px 4px;
-  border: 1px solid color-mix(in srgb, var(--tt-accent) 33%, var(--tt-rule));
-  border-radius: 8px;
-  background: var(--tt-selected);
-  color: var(--tt-selected-ink);
-}
-.tt-focus-chip > span { flex: none; font-weight: 650; }
-.tt-focus-chip > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tt-focus-chip .tt-icon-btn { flex: none; width: 23px; min-height: 23px; border-color: transparent; }
-
 .tt-inline { display: flex; align-items: center; gap: 6px; padding-left: 6px; color: var(--tt-muted); }
 .tt-workbench select, .tt-workbench input {
   padding: 6px 8px;
@@ -183,17 +162,7 @@
 .tt-empty-icon { color: var(--tt-accent); font-size: 48px; line-height: 1; }
 .tt-graph-empty { position: absolute; inset: 0; pointer-events: none; }
 .tt-graph-empty button { pointer-events: auto; }
-.tt-legend {
-  position: absolute;
-  left: 10px;
-  bottom: 10px;
-  padding: 3px 7px;
-  border-radius: 5px;
-  background: var(--tt-graph-fill);
-  color: var(--tt-muted);
-  font-size: 11px;
-  pointer-events: none;
-}
+
 .tt-zoom { position: absolute; right: 10px; bottom: 37px; display: flex; gap: 4px; }
 .tt-node {
   --tt-node-ink: var(--tt-available-ink);
@@ -334,7 +303,6 @@
   .tt-btn, .tt-tree-link, .tt-relation, .tt-result { min-height: 40px; }
   .tt-btn.tt-icon-btn { width: 40px; min-height: 40px; }
   .tt-header { padding: 10px; }
-  .tt-legend { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -357,13 +325,9 @@
 .tt-menu-section { display: grid; gap: 2px; margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--tt-rule); }
 .tt-menu-action { padding: 7px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--tt-text); text-align: left; cursor: pointer; }
 .tt-menu-action.tt-danger { color: var(--tt-danger); }
-.tt-canvas-actions { top: 14px; right: 14px; }
 @container (max-width: 515px) {
   .tt-tree-menu { width: min(225px, calc(100% - 154px)); top: 10px; left: 10px; }
-  .tt-canvas-actions { top: 10px; right: 10px; gap: 4px; }
-  .tt-canvas-actions .tt-btn { padding-inline: 7px; font-size: 12px; }
   .tt-trigger-mark { display: none; }
-  .tt-focus-chip { top: 72px; left: 10px; max-width: 50%; }
 }
 
 .tt-tree-edit { display: flex; align-items: center; gap: 8px; padding: 3px 9px; color: var(--tt-accent); }
@@ -392,33 +356,81 @@
 .tt-composite[data-focus="quiet"] { opacity: .45; }
 .tt-proxy-edge-label { position: absolute; pointer-events: auto; padding: 2px 5px; border-radius: 4px; background: var(--b3-theme-background); color: var(--tt-muted); font-size: 10px; }
 
-.tt-decision { display:flex; flex:1; min-width:0; min-height:0; flex-direction:column; }
-.tt-decision-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px; background:var(--b3-theme-background); z-index:3; }
-.tt-decision-controls label { display:flex; gap:4px; align-items:center; font-size:12px; }
-.tt-decision-controls select { max-width:120px; color:var(--b3-theme-on-background); background:var(--b3-theme-surface); border:1px solid var(--b3-border-color); border-radius:4px; padding:4px; }
-.tt-decision-body { display:flex; min-height:0; flex:1; position:relative; }
-.tt-decision-graph { flex:1; min-width:0; position:relative; }
-.tt-decision-axes { display:block; pointer-events:none; }
-.tt-decision-point { position:relative; display:flex; align-items:center; cursor:pointer; transform:translate(-50%,-50%); color:var(--b3-theme-primary); }
-.tt-decision-dot { display:grid; place-items:center; width:28px; height:28px; border-radius:50%; background:var(--b3-theme-primary); color:var(--b3-theme-on-primary); font-size:17px; box-shadow:0 0 0 2px var(--b3-theme-background); }
-.tt-decision-point.is-locked .tt-decision-dot { background:var(--b3-theme-error); }
-.tt-decision-point.is-active .tt-decision-dot { outline:3px solid var(--b3-theme-on-background); }
-.tt-decision-point .vue-flow__handle { opacity:0; }
-.tt-decision-label { position:absolute; top:32px; left:12px; max-width:160px; padding:3px 5px; border-radius:4px; background:var(--b3-theme-background); color:var(--b3-theme-on-background); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:12px; }
-.tt-decision-label small { display:block; }
-.tt-decision-detail { width:300px; overflow:auto; padding:16px; font-size:13px; }
-.tt-decision-detail p { margin:8px 0; }
-.tt-decision-empty { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); pointer-events:none; }
-.tt-link { border:0; padding:0; color:var(--b3-theme-primary); background:none; cursor:pointer; }
-.tt-view-switch { display:flex; flex-wrap:wrap; gap:6px; padding:6px 12px; background:var(--b3-theme-background); }
-.tt-decision-point { pointer-events:all; }
-.tt-decision-point.is-related .tt-decision-dot { box-shadow:0 0 0 3px var(--b3-theme-primary), 0 0 0 5px var(--b3-theme-background); }
-.tt-decision-point.is-near .tt-decision-label { max-width:220px; min-width:145px; padding:7px 9px; border:1px solid var(--tt-rule); box-shadow:0 2px 8px #0002; white-space:normal; }
-.tt-decision-label::before { content:''; position:absolute; left:0; top:-8px; height:8px; border-left:1px solid var(--tt-muted); }
-/* Reserve space for the floating tree selector so the view buttons remain clickable. */
-.tt-view-switch { padding-top:72px; }
-.tt-decision-label.is-suppressed { visibility:hidden; }
-.tt-decision-point:hover .tt-decision-label, .tt-decision-point:focus-visible .tt-decision-label { visibility:visible; z-index:5; }
-.tt-decision-legend { color:var(--tt-muted); font-size:11px; }
-
+/* The tree picker, layout and view tools float over one uninterrupted canvas. */
+.tt-floating-tools { position: absolute; z-index: 5; top: 14px; right: 14px;
+  display: flex; align-items: stretch; border: 1px solid var(--tt-rule); border-radius: 10px;
+  background: var(--tt-panel); box-shadow: 0 3px 14px var(--tt-shadow); }
+.tt-tool-popover { position: relative; min-width: 0; }
+.tt-tool-popover + .tt-tool-popover { border-left: 1px solid var(--tt-rule); }
+.tt-tool-trigger { display: flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 48px; padding: 0 11px; border-radius: 9px; cursor: pointer; list-style: none; font-size: 12px; font-weight: 650; }
+.tt-tool-trigger::-webkit-details-marker { display: none; }
+.tt-tool-trigger:hover, .tt-tool-popover[open] > .tt-tool-trigger { background: var(--tt-hover); }
+.tt-tool-trigger svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.2; }
+.tt-tool-chevron { font-size: 14px; color: var(--tt-muted); }
+.tt-tool-more { width: 47px; padding: 0; }
+.tt-tool-panel { position: absolute; top: calc(100% + 8px); right: 0; width: min(252px, calc(100cqw - 26px));
+  display: grid; gap: 3px; padding: 8px; border-radius: 11px; border: 1px solid var(--tt-rule);
+  background: var(--tt-panel); box-shadow: 0 10px 30px var(--tt-shadow); }
+.tt-layout-panel { width: 136px; }
+.tt-tool-label { padding: 4px 8px; color: var(--tt-muted); font-size: 11px; font-weight: 650; }
+.tt-tool-panel .tt-menu-action { display: flex; align-items: center; justify-content: space-between; min-height: 33px; }
+.tt-tool-panel [aria-pressed="true"] { color: var(--tt-selected-ink); background: var(--tt-selected); }
+.tt-tool-row { display: flex; align-items: center; justify-content: space-between; gap: 7px; min-height: 36px; padding: 2px 4px; }
+.tt-tool-row > span { color: var(--tt-muted); font-size: 12px; }
+.tt-option-group { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--tt-side); }
+.tt-option-group button { min-height: 29px; padding: 3px 8px; border: 0; border-radius: 5px; background: none;
+  color: var(--tt-text); cursor: pointer; white-space: nowrap; font-size: 12px; }
+.tt-body[data-layout="matrix"] .tt-graph { background-image: radial-gradient(color-mix(in srgb, var(--tt-grid) 56%, transparent) 1px, transparent 1px); }
+.tt-matrix-axes { display: block; pointer-events: none; overflow: visible; }
+.tt-matrix-plot { fill: color-mix(in srgb, var(--tt-base) 84%, transparent); stroke: var(--tt-rule); }
+.tt-matrix-priority { fill: color-mix(in srgb, var(--tt-accent) 4%, transparent); }
+.tt-matrix-guides { fill: none; stroke: var(--tt-grid); stroke-dasharray: 4 7; }
+.tt-matrix-quadrants { fill: var(--tt-muted); font-size: 19px; font-weight: 650; }
+.tt-matrix-accent { fill: var(--tt-selected-ink); }
+.tt-matrix-ticks { fill: var(--tt-muted); font-size: 15px; }
+.tt-matrix-axis-title { fill: var(--tt-text); font-size: 17px; font-weight: 650; }
+.tt-matrix-card { position: relative; width: 28px; height: 28px; cursor: pointer; color: var(--tt-available-ink); --tt-point-fill: var(--tt-available-fill); }
+.tt-matrix-card[data-tone="locked"] { color: var(--tt-locked-ink); --tt-point-fill: var(--tt-locked-fill); }
+.tt-matrix-card[data-tone="done"] { color: var(--tt-done-ink); --tt-point-fill: var(--tt-done-fill); }
+.tt-matrix-card[data-tone="doing"] { color: var(--tt-doing-ink); --tt-point-fill: var(--tt-doing-fill); }
+.tt-matrix-card .vue-flow__handle { opacity: 0; pointer-events: none; }
+.tt-matrix-dot { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 9px;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: var(--tt-point-fill);
+  font: 700 17px/1 var(--b3-font-family, system-ui); box-shadow: 0 2px 4px var(--tt-shadow); }
+.tt-matrix-card[data-focus="active"] .tt-matrix-dot { outline: 2px solid var(--tt-accent); outline-offset: 2px; }
+.tt-matrix-label { position: absolute; top: 31px; left: 14px; transform: translateX(-50%); max-width: 170px;
+  padding: 3px 7px; border-radius: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: color-mix(in srgb, var(--tt-panel) 94%, transparent); font-size: 16px; color: var(--tt-text); }
+.tt-matrix-label.is-quiet { visibility: hidden; }
+.tt-matrix-card:hover .tt-matrix-label, .tt-matrix-card:focus-visible .tt-matrix-label,
+.tt-matrix-card[data-focus="active"] .tt-matrix-label { visibility: visible; }
+.tt-matrix-empty { position: absolute; left: 50%; bottom: 38px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px; padding: 5px 8px 5px 12px; border: 1px solid var(--tt-rule);
+  border-radius: 9px; background: var(--tt-panel); white-space: nowrap; color: var(--tt-muted); }
+.tt-score { display: grid; grid-template-columns: .75fr 1.25fr; gap: 9px; padding: 10px;
+  margin-top: 12px; border-radius: 8px; background: var(--tt-side); }
+.tt-score div small { display: block; color: var(--tt-muted); }
+.tt-score strong { font-size: 14px; font-variant-numeric: tabular-nums; }
+.tt-score details { grid-column: 1 / -1; color: var(--tt-muted); font-size: 12px; }
+.tt-score summary { cursor: pointer; }
+.tt-score .tt-link { display: block; text-align: left; }
+.tt-link { border: 0; border-radius: 4px; padding: 2px 3px; color: var(--tt-selected-ink); background: none; cursor: pointer; }
+.tt-detail { position: absolute; right: 14px; top: 77px; bottom: 16px; width: min(290px, calc(100% - 28px));
+  border: 1px solid var(--tt-rule); border-radius: 12px; box-shadow: 0 10px 28px var(--tt-shadow); z-index: 3; }
+.tt-detail h2 { padding-right: 27px; }
+.tt-zoom { right: 14px; bottom: 14px; }
+.tt-body:has(.tt-detail) .tt-zoom { right: min(319px, 49%); }
+@container (max-width: 515px) {
+  .tt-floating-tools { top: 10px; right: 10px; }
+  .tt-tool-trigger { min-height: 44px; gap: 5px; padding-inline: 8px; }
+  .tt-tool-more { width: 41px; }
+  .tt-detail { top: 67px; right: 10px; bottom: 10px; width: min(265px, calc(100% - 20px)); }
+  .tt-body:has(.tt-detail) .tt-zoom { visibility: hidden; }
+}
 .tt-archive-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+
+.tt-native-link { margin-top: 7px; }
+.tt-inline-editor { margin-top: 12px; color: var(--tt-muted); }
+.tt-inline-editor summary { cursor: pointer; font-size: 12px; }
+.tt-inline-editor[open] summary { margin-bottom: 7px; }
