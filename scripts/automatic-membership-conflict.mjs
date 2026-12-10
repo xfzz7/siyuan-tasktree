@@ -32,4 +32,36 @@ assert.ok(withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>n
 const checked=await settings()
 assert.equal(Object.hasOwn(checked, 'excluded'),false,'old exclusion key removed')
 assert.equal(checked.testUnrelatedKey,true,'unrelated configuration preserved')
-console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true,noStoredExclusions:true}));await rm(temp,{recursive:true,force:true})
+const original = refreshed.trees[0]
+const other = { ...original, id: '20261209000001-abcdefg', name: 'other' }
+refreshed.trees.push(other)
+await store.sync(refreshed,docs,true)
+await store.setStatus(child,'doing')
+await store.setAttribute(child,'importance','高')
+const taskID = (await getRows()).find(item=>item.doc===child)?.id
+assert.ok(taskID)
+const beforeRemoval = await store.load()
+beforeRemoval.trees[0].excluded = [child]
+await store.sync(beforeRemoval,await readTreeDocuments([root]),true)
+assert.equal((await getRows()).find(item=>item.doc===child)?.id,taskID,'another tree preserves the same task row')
+const stillDoing = await readTreeDocuments([root])
+await store.sync(beforeRemoval,stillDoing,false)
+assert.equal(stillDoing.get(child)?.status,'doing')
+assert.equal(stillDoing.get(child)?.attributes?.importance,'高')
+
+const lastRemoval = await store.load()
+lastRemoval.trees.forEach(tree=>{ tree.excluded = [child] })
+await store.sync(lastRemoval,await readTreeDocuments([root]),true)
+assert.ok(!(await getRows()).some(item=>item.doc===child),'last-tree removal deletes the task row')
+assert.ok((await readTreeDocuments([root])).has(child),'last-tree removal does not delete the native document')
+await store.sync(lastRemoval,await readTreeDocuments([root]),false)
+assert.ok(!(await getRows()).some(item=>item.doc===child),'refresh does not recreate an excluded task in this run')
+
+const reloaded = await store.load()
+const readmitted = await readTreeDocuments([root])
+await store.sync(reloaded,readmitted,false)
+const newID = (await getRows()).find(item=>item.doc===child)?.id
+assert.ok(newID && newID!==taskID,'fresh session creates a new row, not a restored row')
+assert.equal(readmitted.get(child)?.status,'todo')
+assert.equal(readmitted.get(child)?.attributes?.importance,undefined)
+console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true,noStoredExclusions:true,lastTreeRemoval:true}));await rm(temp,{recursive:true,force:true})

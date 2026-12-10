@@ -176,8 +176,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   const explicit = new Map<string, string[]>()
   const effective = new Map<string, string[]>()
   const required = new Map<string, string>()
-  // Keep source rows for excluded descendants so an explicit re-add retains
-  // their data. Only effective tree composition contributes to aggregation.
+  // Use actual memberships for both composition and native row lifetime.
   const projected: TaskTree[] = []
   const globalTasks = new Map<string, TaskDocument>()
   const targetEdges = new Map<string, { edge: StoredEdge; effective: boolean }>()
@@ -185,14 +184,10 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     const treeItem = treeRows.get(tree.id)!.id
     const graph = withSubtasks(tree, [...docs.values()])
     projected.push(graph)
-    const globalGraph = withSubtasks({ ...tree, excluded: [] }, [...docs.values()])
     const missing = new Map((tree.missingDocuments ?? []).map(doc => [doc.id, doc]))
-    for (const node of globalGraph.nodes) {
+    for (const node of graph.nodes) {
       const doc = docs.get(node.docId) ?? missing.get(node.docId)
       if (doc) globalTasks.set(node.docId, docs.has(node.docId) ? doc : { ...doc, missing: true })
-      required.set(node.docId, node.title)
-    }
-    for (const node of graph.nodes) {
       required.set(node.docId, node.title)
       effective.set(node.docId, [...(effective.get(node.docId) ?? []), treeItem])
       if (!node.automatic) explicit.set(node.docId, [...(explicit.get(node.docId) ?? []), treeItem])
@@ -221,7 +216,10 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     for (const [id, row] of current.tasks) {
       const explicitItems = relation(row, schema.tasks.explicit)
       const previousItems = [...explicitItems, ...relation(row, schema.tasks.effective)]
-      if (required.has(id) || effective.has(id) || explicitItems.some(item => !knownTreeItems.has(item)) ||
+      // Only retire a previously enrolled row during an explicit edit.
+      // Dormant edges do not keep it alive; resolved incident edges are
+      // removed below with the row, while unrelated or ambiguous data stays.
+      if (effective.has(id) || previousItems.some(item => !knownTreeItems.has(item)) ||
         !previousItems.some(item => knownTreeItems.has(item))) continue
       removedTasks.add(row.id)
       taskRows.delete(id)
