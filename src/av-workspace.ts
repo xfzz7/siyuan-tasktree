@@ -1,7 +1,7 @@
 import { isEmptyLocalWorkspace, isUntouchedStarterDocument, starterTitle } from './first-install'
 import { insertRows, nodeID, primary, readDatabase, relationCell, removeRows, rows, selectCell, textCell, transaction, updateCell, checkboxCell } from './av'
 import type { Cell, DatabaseRef, Operation, Row } from './av'
-import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, schemaAttrs, sourceOptions, statusOptions } from './av-schema'
+import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, sourceOptions, statusOptions } from './av-schema'
 import type { Schema } from './av-schema'
 import { formatDashboard } from './av-dashboard'
 import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
@@ -67,7 +67,7 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
     if (byTree.has(id)) throw new Error('TaskTree 数据库中存在重复的任务树 ID。')
     treeIDs.set(row.id, id)
     treeRows.set(id, row)
-    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])] })
+    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [] })
   }
   for (const row of allTaskRows.values()) {
     const block = row.cells.get(taskPrimary)?.block
@@ -538,7 +538,7 @@ export function avWorkspace(plugin: string) {
       const existingTrees = current.workspace.trees
       const exact = existingTrees.length === legacy.trees.length && existingTrees.every(tree => {
         const old = legacy.trees.find(item => item.id === tree.id)
-        return !!old && old.name === tree.name && !tree.excluded?.length &&
+        return !!old && old.name === tree.name &&
           sameSet(tree.nodes.map(node => node.docId), old.nodes.map(node => node.docId)) &&
           sameSet(tree.edges.map(edge => JSON.stringify(edge)), old.edges.map(edge => JSON.stringify(edge))) &&
           JSON.stringify(Object.entries(tree.childKinds ?? {}).sort()) === JSON.stringify(Object.entries(old.childKinds ?? {}).sort())
@@ -609,7 +609,6 @@ export function avWorkspace(plugin: string) {
     }
     for (const tree of workspace.trees) {
       for (const node of tree.nodes) ids.add(node.docId)
-      for (const id of tree.excluded ?? []) ids.add(id)
     }
     const all = [...ids].filter(id => validID.test(id))
     const validity = await documentValidity(all)
@@ -646,34 +645,9 @@ export function avWorkspace(plugin: string) {
     const existingTaskRows = [...current.tasks.values()].filter(row => rowIDs.has(row.id)).map(row => row.id)
     if (existingTaskRows.length) operations.push(removeRows(schema.tasks, existingTaskRows))
     pruneDeletedDocuments(workspace, deleted)
-    const excluded = excludedByTree(workspace)
-    const attributesChanged = !sameTreeSetting(schema.excluded, excluded)
-    const nextSchema = attributesChanged ? { ...schema, excluded } : schema
-    if (attributesChanged) {
-      await assertCurrentSchema()
-      operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
-    }
     await transaction(operations)
-    schema = nextSchema
     current = readWorkspace(schema, await snapshot(schema), {})
     return deleted
-  }
-
-  function excludedByTree(workspace: Workspace) {
-    return Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length)
-      .map(tree => [tree.id, [...new Set(tree.excluded)].sort()] as const).sort(([a], [b]) => a.localeCompare(b)))
-  }
-
-  function sameTreeSetting(a: Schema['excluded'], b: Schema['excluded']) {
-    const keys = new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])
-    return [...keys].every(id => sameSet(a?.[id] ?? [], b?.[id] ?? []))
-  }
-
-  async function assertCurrentSchema() {
-    const latest = await readSchema(schema.docID)
-    if (JSON.stringify(latest) !== JSON.stringify(schema)) {
-      throw new Error('TaskTree 配置在同步期间发生变化；已保留修改，请刷新后重试。')
-    }
   }
 
   function hydrateDocuments(docs: Documents, statuses = current.statuses) {
@@ -694,7 +668,7 @@ export function avWorkspace(plugin: string) {
     async load() {
       const previous = current
       await initialize()
-      schema = await readSchema(schema.docID)
+      schema = await readSchema(schema.docID, true)
       current = readWorkspace(schema, await snapshot(schema), {})
       try {
         await cleanupDeleted(current.workspace, new Map(), previous)
@@ -717,10 +691,6 @@ export function avWorkspace(plugin: string) {
       const deleted = await cleanupDeleted(workspace, docs)
       for (const id of deleted) docs.delete(id)
       const { operations, statuses } = planUpdates(schema, current, workspace, docs, writeSources, false)
-      const excluded = writeSources ? excludedByTree(workspace) : schema.excluded
-      const attributesChanged = !sameTreeSetting(schema.excluded, excluded)
-      const nextSchema = attributesChanged ? { ...schema, excluded } : schema
-      if (attributesChanged) operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
       const beforeWrite = await documentValidity([...docs.keys()])
       if ([...beforeWrite.values()].some(state => state !== 'exists')) {
         throw new Error('任务文档在同步期间发生变化，请刷新后重试。')
@@ -729,15 +699,7 @@ export function avWorkspace(plugin: string) {
       if (businessFingerprint(schema, latest) !== businessFingerprint(schema, current)) {
         throw new Error('原生任务或依赖在同步期间发生变化；已保留修改，请刷新后重试。')
       }
-      if (attributesChanged) await assertCurrentSchema()
       await transaction(operations)
-      if (attributesChanged) {
-        const checked = await readSchema(schema.docID)
-        if (!sameTreeSetting(checked.excluded, excluded)) {
-          throw new Error('TaskTree 排除规则写入未能确认，请刷新后重试。')
-        }
-        schema = checked
-      }
       if (operations.length) current = readWorkspace(schema, await snapshot(schema), {})
       hydrateDocuments(docs, statuses)
       for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {

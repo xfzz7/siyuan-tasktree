@@ -42,6 +42,7 @@ export interface TaskTree {
   childPositions?: Record<string, Point>
   // Keys are parent:child, independent of the dependency arrow.
   childKinds?: Record<string, DependencyKind>
+  // Runtime only: do not store these document IDs in the native schema.
   excluded?: string[]
   // Last known hierarchy for unavailable automatic documents; never treated as live document data.
   missingDocuments?: TaskDocument[]

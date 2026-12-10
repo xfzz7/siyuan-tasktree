@@ -66,7 +66,7 @@ test('excluding the last child unlocks the parent even while its native row rema
   // A separately tracked child is not a composition edge without its parent.
   const independent = { ...second, nodes: [{ ...root, docId: 'c', title: 'c' }] }
   assert.equal(aggregateTasks(docs, project(first, independent)).p.composite, false)
-  // Removing and re-adding the parent does not cancel a child's explicit exclusion.
+  // A membership projection does not alter the exclusions passed by its caller.
   first.nodes = []
   first.nodes.push(root)
   assert.equal(aggregateTasks(docs, project(first)).p.composite, false)

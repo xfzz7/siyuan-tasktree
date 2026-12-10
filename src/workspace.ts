@@ -77,8 +77,19 @@ export function createWorkspace(storage: Persistence) {
     state.workspace = applyViews({ ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) })
   }
 
-  async function load() {
+  async function loadDraft() {
     const workspace = await storage.load()
+    // Exclusions belong to this live workspace, not the native schema or AV.
+    const previous = new Map(state.workspace.trees.map(tree => [tree.id, tree.excluded]))
+    for (const tree of workspace.trees) {
+      const excluded = previous.get(tree.id)
+      if (excluded?.length) tree.excluded = [...excluded]
+    }
+    return workspace
+  }
+
+  async function load() {
+    const workspace = await loadDraft()
     const documents = await documentIndex(workspace)
     await storage.sync(workspace, documents, false)
     publish(workspace, [...documents.values()])
@@ -109,7 +120,7 @@ export function createWorkspace(storage: Persistence) {
 
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
     return serialize(async () => {
-      const draft = await storage.load()
+      const draft = await loadDraft()
       if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
       await change(draft)
       const documents = await documentIndex(draft)
@@ -237,14 +248,18 @@ export function createWorkspace(storage: Persistence) {
   async function addDocument(treeId: string, id: string, point?: Point, replacement?: string) {
     const [doc] = await readDocuments([id])
     if (!doc) throw new Error('找不到这篇思源文档。')
-    await editGraph(treeId, (tree, graph, documents) => {
+    await editGraph(treeId, async (tree, graph, documents) => {
       if (replacement) {
         if (documents.has(replacement)) throw new Error('原文档已恢复，请刷新后重试。')
         replaceMember(tree, graph, replacement, doc)
         return
       }
-      tree.excluded = tree.excluded?.filter(item => item !== id)
       if (tree.nodes.some(node => node.docId === id)) return
+      if (tree.excluded?.length) {
+        const subtree = await readTreeDocuments([id])
+        if (!subtree.has(id)) throw new Error('找不到这篇思源文档，请刷新后重试。')
+        tree.excluded = tree.excluded.filter(item => !subtree.has(item))
+      }
       const existing = tree.nodes.at(-1)
       const position = point ?? { x: existing?.x ?? 0, y: existing ? existing.y + 108 : 0 }
       tree.nodes.push({ docId: id, title: doc.title, ...position })
@@ -253,7 +268,7 @@ export function createWorkspace(storage: Persistence) {
 
   function changeStatus(treeId: string, id: string, status: Exclude<TaskStatus, 'archived'>) {
     return serialize(async () => {
-      const workspace = await storage.load()
+      const workspace = await loadDraft()
       if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
       const tree = workspace.trees.find(item => item.id === treeId)
       if (!tree) throw new Error('这张任务树已不存在。')
@@ -281,7 +296,7 @@ export function createWorkspace(storage: Persistence) {
 
   function changeArchived(id: string, archive: boolean) {
     return serialize(async () => {
-      const workspace = await storage.load()
+      const workspace = await loadDraft()
       if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
       const index = await documentIndex(workspace)
       await storage.sync(workspace, index, false)

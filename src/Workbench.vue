@@ -730,7 +730,7 @@ function confirmRemoval() {
       <template v-else-if="mode === 'remove-node' || mode === 'delete-tree'">
         <p>{{ mode === 'delete-tree' ? `将删除「${deletingTree?.name ?? ''}」及其连线。` :
           '从当前树移除此任务及其自动加入的子任务。单独加入这棵树的子任务会保留。' }}</p>
-        <p>这不会删除思源文档。从所有任务树移除的子任务不再计入父任务进度。</p>
+        <p>这不会删除思源文档。自动子任务仅在本次使用中移除；重新加入父任务或重载插件后，会按文档层级重新纳入。</p>
         <button class="tt-btn tt-danger" :disabled="busy" @click="confirmRemoval">确认{{ mode === 'delete-tree' ? '删除' : '移除' }}</button>
       </template>
     </dialog>
