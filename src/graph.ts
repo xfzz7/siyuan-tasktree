@@ -50,6 +50,8 @@ export interface TaskTree {
 export interface Workspace {
   version: 1
   trees: TaskTree[]
+  // Ephemeral: display an incomplete snapshot without authorizing mutations.
+  readOnlyReason?: string
 }
 
 export interface TaskAggregate {

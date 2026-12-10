@@ -10,7 +10,9 @@ const target = new URL(process.env.TASKTREE_TEST_ORIGIN)
 if (!['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname)) throw Error('Only a local disposable instance is supported')
 const repo = process.cwd(), root = await mkdtemp(join(tmpdir(), 'tasktree-native-test-')), legacy = join(root, 'old')
 await mkdir(legacy)
-const revision = process.env.TASKTREE_TEST_REVISION ?? 'bba203d3eec254b56339ddc4a87e7704737d4724'
+const previousVersion = process.env.TASKTREE_TEST_PREVIOUS_VERSION ?? '1.0.3'
+assert.ok(['1.0.2', '1.0.3'].includes(previousVersion))
+const revision = previousVersion === '1.0.2' ? 'v1.0.2' : 'bba203d3eec254b56339ddc4a87e7704737d4724'
 const archive = execFileSync('git', ['archive', revision], { cwd: repo, maxBuffer: 30 * 1024 * 1024 })
 execFileSync('tar', ['-x', '-C', legacy], { input: archive })
 await symlink(resolve(repo, 'node_modules'), join(legacy, 'node_modules'))
@@ -20,7 +22,7 @@ const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,ta
 async function api(path,data={}){for(let i=0;i<60;i++){const result=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(result.code===0)return result.data;if(result.data?.reason!=='indexUnavailable')throw Error(path+': '+JSON.stringify(result));await new Promise(r=>setTimeout(r,200))}throw Error('index unavailable')}
 assert.equal((await api('notebook/lsNotebooks')).notebooks.length, 0, 'requires a fresh instance without notebooks')
 assert.equal((await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]))?.length ?? 0, 0, 'requires empty TaskTree storage')
-const ws=old.avWorkspace('siyuan-tasktree'); ws.requestInitialization(); const initial=await ws.load();assert.equal(initial.trees.length,0)
+const ws=old.avWorkspace('siyuan-tasktree'); ws.requestInitialization?.(); const initial=await ws.load();assert.equal(initial.trees.length,0)
 const notebook=(await api('notebook/createNotebook',{name:'test'})).notebook.id
 const doc=await api('filetree/createDocWithMd',{notebook,path:'/task',markdown:'test'})
 const kept=await api('filetree/createDocWithMd',{notebook,path:'/keep',markdown:'keep'})
@@ -34,12 +36,12 @@ const oldEdges=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID
 const originalView=oldEdges.views.find(view=>view.table), originalColumn=originalView.table.columns[0].id
 await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'setAttrViewColsWidth',...oldSchema.edges,viewID:originalView.id,data:{[originalColumn]:'333px'}}]}]})
 const configuredView=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID:oldSchema.edges.blockID})).av.views.find(view=>view.id===originalView.id)
-let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);assert.equal(entries?.length??0,0)
+let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);if (previousVersion === '1.0.3') assert.equal(entries?.length??0,0)
 const newer=next.avWorkspace('siyuan-tasktree')
 let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
 const schemaAfterUpgrade=JSON.parse((await api('attr/getBlockAttrs',{id:newer.dashboardID()}))['custom-tasktree-databases'])
-assert.equal(oldSchema.nativeStorage, 2, 'use the released native storage format')
-assert.equal(schemaAfterUpgrade.nativeStorage, 2, 'preserve the v1.0.3 migration marker')
+assert.equal(oldSchema.nativeStorage, previousVersion === '1.0.3' ? 2 : undefined, 'use the selected released storage format')
+assert.equal(schemaAfterUpgrade.nativeStorage, 2, 'converge to the v1.0.3 native storage marker')
 assert.ok(schemaAfterUpgrade.edgeDocuments?.source && schemaAfterUpgrade.edgeDocuments?.target)
 assert.ok(schemaAfterUpgrade.taskFields?.importance && schemaAfterUpgrade.taskFields?.scheduled && schemaAfterUpgrade.taskFields?.board)
 const taskDB=(await api('av/getAttributeView',{id:schemaAfterUpgrade.tasks.avID,blockID:schemaAfterUpgrade.tasks.blockID})).av
@@ -106,10 +108,21 @@ if(process.env.TASKTREE_TEST_REBIND==='1') {
 const observer=process.env.TASKTREE_TEST_DELETE_OFFLINE==='1' ? next.avWorkspace('siyuan-tasktree') : moved
 const [deletedRow]=await api('query/sql',{stmt:`SELECT box,path FROM blocks WHERE id='${doc}'`})
 await api('filetree/removeDoc',{notebook:deletedRow.box,path:deletedRow.path});await api('sqlite/flushTransaction')
-await observer.load()
+const readOnly = await observer.load()
+assert.match(readOnly.readOnlyReason, /暂时无法确认/)
+assert.ok(readOnly.trees.find(tree=>tree.id==='20261209000001-abcdefg').nodes.some(node=>node.docId===kept),
+  'an unavailable document must not hide an unrelated available task')
 const movedAttrs=await api('attr/getBlockAttrs',{id:originalDashboard}),movedSchema=JSON.parse(movedAttrs['custom-tasktree-databases'])
-const {av:edgeDB}=await api('av/getAttributeView',{id:movedSchema.edges.avID,blockID:movedSchema.edges.blockID})
-assert.equal(next.rows(edgeDB).size,process.env.TASKTREE_TEST_REBIND==='1'?1:0,'rebound dependencies must be preserved; confirmed deleted endpoints should be cleaned')
+const readEdges=()=>api('av/getAttributeView',{id:movedSchema.edges.avID,blockID:movedSchema.edges.blockID}).then(({av})=>[...next.rows(av).values()].map(row=>row.id))
+const preserved=await readEdges()
+assert.equal(preserved.length,1,'an ambiguous dependency must not be removed')
+const visible=await next.readTreeDocuments([kept])
+await observer.sync(readOnly, visible, false)
+assert.ok(visible.get(kept)?.attributes,'available tasks retain native attributes in read-only preview')
+await assert.rejects(observer.sync(readOnly, visible, true), /暂时无法确认/)
+await assert.rejects(observer.setStatus(kept, 'doing'), /暂时无法确认/)
+await assert.rejects(observer.setAttribute(kept, 'importance', '低'), /暂时无法确认/)
+assert.deepEqual(await readEdges(),preserved,'read-only refresh must not write back or delete the edge')
 // Destructive checks below run only after the disposable-workspace guard above.
 const dashboard=restarted.dashboardID()
 const attrs=await api('attr/getBlockAttrs',{id:dashboard})
@@ -126,4 +139,4 @@ if (process.env.TASKTREE_TEST_KERNEL_LOG) {
   assert.doesNotMatch(log, /commit tx failed|restore transaction sources .* failed/, 'kernel must not report failed transactions')
 }
 await rm(root, { recursive: true, force: true })
-console.log('PASS: real kernel v1.0.3 → v1.1 upgrade, zero plugin storage, endpoints and views')
+console.log(`PASS: real kernel v${previousVersion} → v1.1 upgrade, endpoints, views and read-only preservation after ambiguous deletion`)

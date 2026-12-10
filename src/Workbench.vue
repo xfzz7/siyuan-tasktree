@@ -398,10 +398,11 @@ function confirmRemoval() {
           </div>
         </div>
       </details>
-      <div v-if="visibleError || notice || tree?.hiddenEdgeCount || deadlocked" class="tt-notices">
+      <div v-if="visibleError || notice || tree?.hiddenEdgeCount || deadlocked || state.workspace.readOnlyReason" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
+        <p v-if="state.workspace.readOnlyReason" class="tt-alert" role="status">{{ state.workspace.readOnlyReason }}</p>
         <p v-if="tree?.hiddenEdgeCount" class="tt-alert" role="status">
           {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
         </p>

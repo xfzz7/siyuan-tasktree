@@ -109,6 +109,7 @@ export function createWorkspace(storage: Persistence) {
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
     return serialize(async () => {
       const draft = await storage.load()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
       await change(draft)
       const documents = await documentIndex(draft)
       await storage.sync(draft, documents, true)
@@ -248,6 +249,7 @@ export function createWorkspace(storage: Persistence) {
   function changeStatus(treeId: string, id: string, status: TaskStatus) {
     return serialize(async () => {
       const workspace = await storage.load()
+      if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
       const tree = workspace.trees.find(item => item.id === treeId)
       if (!tree) throw new Error('这张任务树已不存在。')
       const index = await documentIndex(workspace)

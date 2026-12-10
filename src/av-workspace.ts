@@ -1,3 +1,4 @@
+import { isEmptyLocalWorkspace, isUntouchedStarterDocument, starterTitle } from './first-install'
 import { insertRows, nodeID, primary, readDatabase, relationCell, removeRows, rows, selectCell, textCell, transaction, updateCell, checkboxCell } from './av'
 import type { Cell, DatabaseRef, Operation, Row } from './av'
 import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, schemaAttrs, sourceOptions, statusOptions } from './av-schema'
@@ -5,7 +6,7 @@ import type { Schema } from './av-schema'
 import { formatDashboard } from './av-dashboard'
 import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
-import { documentValidity, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
+import { documentValidity, jsonFile, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
 import { pruneDeletedDocuments } from './deleted-documents'
 import { attributeCell, readTaskAttributes } from './task-attributes'
 import type { TaskAttributes } from './task-attributes'
@@ -17,6 +18,11 @@ type StoredEdge = Dependency & { tree: string; origin: Origin }
 type TreeLayout = Pick<TaskTree, 'viewport' | 'layout' | 'childPositions' | 'collapsed'> & { positions: Record<string, Point> }
 type Layouts = Record<string, TreeLayout>
 type Documents = Map<string, TaskDocument>
+class UnconfirmedDocuments extends Error {
+  constructor(count: number) {
+    super(`有 ${count} 篇任务文档暂时无法确认。已保留任务和依赖，画布可查看；TaskTree 暂停写入和刷新派生字段。请检查思源索引、同步和笔记本状态后刷新。`)
+  }
+}
 const databaseRoles = ['trees', 'tasks', 'edges'] as const
 const validID = /^\d{14}-[a-z0-9]{7}$/
 const relation = (row: Row, key: string) => row.cells.get(key)?.relation?.blockIDs ?? []
@@ -117,7 +123,7 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
     if (origin === 'override') (tree.childKinds ??= {})[target + ':' + source] = kind
   }
   return {
-    workspace: { version: 1, trees: [...byTree.values()] } satisfies Workspace,
+    workspace: { version: 1, trees: [...byTree.values()] } as Workspace,
     treeRows, tasks, allTaskRows, edges, orphanEdges, statuses, treePrimary, taskPrimary, edgePrimary,
   }
 }
@@ -443,8 +449,26 @@ export function avWorkspace(plugin: string) {
     }
   }
 
+  type Notebook = { id: string; name: string; closed: boolean; encrypted: boolean }
+  const listInstallationNotebooks = () => request<{ notebooks: Notebook[] }>('notebook/lsNotebooks', {})
+
+  async function canBootstrap(notebooks: Notebook[], legacyFiles: Awaited<ReturnType<typeof readDirectory>>) {
+    const starter = notebooks.length === 1 && starterTitle(notebooks[0].name)
+    if (legacyFiles.length || (notebooks.length && !starter)) return false
+    const [data, av] = await Promise.all([readDirectory('/data'), readDirectory('/data/storage/av')])
+    if (!starter) return isEmptyLocalWorkspace(notebooks, data, av, legacyFiles)
+    const id = notebooks[0].id
+    if (!validID.test(id) || av.length ||
+      data.filter(entry => entry.isDir && (validID.test(entry.name))).map(entry => entry.name).join() !== id) return false
+    const contents = (await readDirectory(`/data/${id}`)).filter(entry => entry.name !== '.siyuan')
+    if (contents.length !== 1 || contents[0].isDir || !/^\d{14}-[a-z0-9]{7}\.sy$/.test(contents[0].name)) return false
+    const name = contents[0].name
+    const doc = await jsonFile(`/data/${id}/${name}`).load()
+    return isUntouchedStarterDocument(doc, starter, name.slice(0, -3))
+  }
+
   async function initialize() {
-    const { notebooks } = await request<{ notebooks: { name: string; closed: boolean; encrypted: boolean }[] }>('notebook/lsNotebooks', {})
+    const { notebooks } = await listInstallationNotebooks()
     if (!Array.isArray(notebooks) || notebooks.some(book => typeof book.closed !== 'boolean' || typeof book.encrypted !== 'boolean' || book.closed || book.encrypted)) {
       throw new Error('无法安全发现 TaskTree 工作空间，请打开所有已关闭或加密的笔记本后重试。')
     }
@@ -460,7 +484,18 @@ export function avWorkspace(plugin: string) {
         throw new Error('发现旧版数据库线索，但未找到原生数据库文档。请先在思源中检查或恢复该文档；旧文件已保留。')
       }
       if (await findOrphanedSchema([])) throw new Error('找到孤立的 TaskTree 数据库，请先恢复原数据库文档。')
-      if (!initializeRequested) throw new Error('未找到 TaskTree 工作空间。请确认思源同步完成后，选择初始化新工作空间。')
+      if (!initializeRequested) {
+        if (!(await canBootstrap(notebooks, legacyFiles))) {
+          throw new Error('未找到 TaskTree 工作空间。请确认思源同步完成后，选择初始化新工作空间。')
+        }
+        // Re-read notebook state before creating. If the client just inserted
+        // its starter notebook, let the next refresh verify that notebook.
+        const checked = (await listInstallationNotebooks()).notebooks
+        if (!Array.isArray(checked) || checked.length !== notebooks.length || checked.some((book, i) =>
+          book.id !== notebooks[i].id || book.name !== notebooks[i].name || book.closed || book.encrypted)) {
+          throw new Error('检查期间笔记本发生变化。请等待思源同步完成后刷新。')
+        }
+      }
     }
     schema = found ?? await createSchema()
     initializeRequested = false
@@ -573,9 +608,8 @@ export function avWorkspace(plugin: string) {
     }
     const all = [...ids].filter(id => validID.test(id))
     const validity = await documentValidity(all)
-    if ([...validity.values()].some(state => state === 'unknown')) {
-      throw new Error('无法安全确认任务文档状态；请检查思源索引和已关闭或加密的笔记本后刷新。')
-    }
+    const unknown = [...validity.values()].filter(state => state === 'unknown').length
+    if (unknown) throw new UnconfirmedDocuments(unknown)
     const deleted = new Set(all.filter(id => validity.get(id) === 'deleted'))
     if (!deleted.size) return deleted
     const rowIDs = new Set([...current.tasks].filter(([id]) => deleted.has(id)).map(([, row]) => row.id))
@@ -616,6 +650,18 @@ export function avWorkspace(plugin: string) {
     return deleted
   }
 
+  function hydrateDocuments(docs: Documents, statuses = current.statuses) {
+    for (const [id, doc] of docs) {
+      doc.status = statuses.get(id) ?? 'todo'
+      const row = current.tasks.get(id)
+      if (row && schema.taskFields) doc.attributes = readTaskAttributes(row, schema.taskFields)
+    }
+  }
+
+  function requireWritable() {
+    if (current.workspace.readOnlyReason) throw new Error(current.workspace.readOnlyReason)
+  }
+
   return {
     dashboardID: () => schema?.docID ?? '',
     requestInitialization() { initializeRequested = true },
@@ -624,7 +670,12 @@ export function avWorkspace(plugin: string) {
       await initialize()
       schema = await readSchema(schema.docID)
       current = readWorkspace(schema, await snapshot(schema), {})
-      await cleanupDeleted(current.workspace, new Map(), previous)
+      try {
+        await cleanupDeleted(current.workspace, new Map(), previous)
+      } catch (error) {
+        if (!(error instanceof UnconfirmedDocuments)) throw error
+        return Object.assign(current.workspace, { readOnlyReason: error.message })
+      }
       if (current.orphanEdges.length && !orphanReported) {
         orphanReported = true
         await request('notification/pushMsg', { msg: 'TaskTree 发现端点不完整的依赖；已保留，请在原生依赖库中检查。', timeout: 10000 }).catch(() => undefined)
@@ -632,6 +683,11 @@ export function avWorkspace(plugin: string) {
       return current.workspace
     },
     async sync(workspace: Workspace, docs: Documents, writeSources: boolean) {
+      if (current.workspace.readOnlyReason || workspace.readOnlyReason) {
+        if (writeSources) throw new Error(current.workspace.readOnlyReason ?? workspace.readOnlyReason)
+        hydrateDocuments(docs)
+        return
+      }
       const deleted = await cleanupDeleted(workspace, docs)
       for (const id of deleted) docs.delete(id)
       const { operations, statuses } = planUpdates(schema, current, workspace, docs, writeSources, false)
@@ -655,16 +711,13 @@ export function avWorkspace(plugin: string) {
       await transaction(operations)
       schema = nextSchema
       if (operations.length) current = readWorkspace(schema, await snapshot(schema), {})
-      for (const doc of docs.values()) doc.status = statuses.get(doc.id) ?? 'todo'
-      for (const doc of docs.values()) {
-        const row = current.tasks.get(doc.id)
-        if (row && schema.taskFields) doc.attributes = readTaskAttributes(row, schema.taskFields)
-      }
+      hydrateDocuments(docs, statuses)
       for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {
         doc.status = statuses.get(doc.id) ?? doc.status
       }
     },
     async setStatus(id: string, status: TaskStatus) {
+      requireWritable()
       const latest = readWorkspace(schema, await snapshot(schema), {})
       if (businessFingerprint(schema, latest) !== businessFingerprint(schema, current)) {
         throw new Error('原生任务或依赖在修改状态前发生变化，请刷新后重试。')
@@ -677,8 +730,12 @@ export function avWorkspace(plugin: string) {
       current = checked
     },
     async setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
+      requireWritable()
       const data = await snapshot(schema)
       const latest = readWorkspace(schema, data, {})
+      if (businessFingerprint(schema, latest) !== businessFingerprint(schema, current)) {
+        throw new Error('原生任务或依赖在修改属性前发生变化；已保留修改，请刷新后重试。')
+      }
       const row = latest.tasks.get(id)
       if (!row || !schema.taskFields) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
       const before = readTaskAttributes(row, schema.taskFields)[field]
