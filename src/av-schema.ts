@@ -12,6 +12,7 @@ export const statusOptions = {
   todo: { name: '待办', color: '1' },
   doing: { name: '进行中', color: '3' },
   done: { name: '已完成', color: '4' },
+  archived: { name: '已归档', color: '7' },
 }
 export const kindOptions = { soft: { name: '软依赖', color: '2' }, hard: { name: '硬依赖', color: '6' } }
 export const sourceOptions = {
@@ -29,7 +30,6 @@ interface Schema {
   edgeDocuments?: { source: string; target: string }
   recovering?: boolean
   excluded?: Record<string, string[]>
-  archived?: Record<string, string[]>
   taskFields?: TaskFields
   defaultViews?: Record<'board' | 'list' | 'calendar', { id: string; done: boolean; created?: boolean }>
   tasks: DatabaseRef & { document: string; status: string; explicit: string; effective: string }
@@ -49,7 +49,7 @@ export const taskFieldSpecs = {
   blockers: { name: '阻塞原因（TaskTree）', type: 'text' },
   urgency: { name: '紧迫性（TaskTree）', type: 'select', options: [{ name: '逾期', color: '6' }, { name: '紧急', color: '5' }, { name: '临近', color: '3' }, { name: '暂不紧急', color: '1' }] },
   composite: { name: '包含子任务（TaskTree）', type: 'checkbox' },
-  board: { name: '执行状态（TaskTree）', type: 'select', options: [{ name: '被阻塞', color: '6' }, { name: '可开始', color: '4' }, { name: '进行中', color: '3' }, { name: '已完成', color: '1' }] },
+  board: { name: '执行状态（TaskTree）', type: 'select', options: [{ name: '被阻塞', color: '6' }, { name: '可开始', color: '4' }, { name: '进行中', color: '3' }, { name: '已完成', color: '1' }, { name: '已归档', color: '7' }] },
 } as const
 
 function newSchema(docID: string): Schema {
@@ -77,12 +77,9 @@ export function parseSchema(docID: string, raw: string) {
     new Set(Object.values(schema.taskFields)).size !== Object.keys(schema.taskFields).length)) {
     throw new Error('TaskTree 任务属性字段配置无效。')
   }
-  for (const key of ['excluded', 'archived'] as const) {
-    const map = schema[key]
-    if (map !== undefined && (typeof map !== 'object' || map === null || Array.isArray(map) ||
-      Object.entries(map).some(([id, docs]) => !id || !Array.isArray(docs) || docs.some(doc => typeof doc !== 'string' || !idPattern.test(doc))))) {
-      throw new Error(key === 'archived' ? 'TaskTree 归档规则配置无效。' : 'TaskTree 排除规则配置无效。')
-    }
+  if (schema.excluded !== undefined && (typeof schema.excluded !== 'object' || schema.excluded === null || Array.isArray(schema.excluded) ||
+    Object.entries(schema.excluded).some(([id, docs]) => !id || !Array.isArray(docs) || docs.some(doc => typeof doc !== 'string' || !idPattern.test(doc))))) {
+    throw new Error('TaskTree 排除规则配置无效。')
   }
   if (schema.version !== 1 || schema.docID !== docID || typeof schema.ready !== 'boolean' ||
     (schema.recovering !== undefined && typeof schema.recovering !== 'boolean') ||
@@ -93,6 +90,7 @@ export function parseSchema(docID: string, raw: string) {
       !idPattern.test((schema[key] as unknown as Record<string, string>)[field])))) {
     throw new Error('TaskTree 数据库配置无效。')
   }
+  delete (schema as Schema & { archived?: unknown }).archived
   return schema
 }
 

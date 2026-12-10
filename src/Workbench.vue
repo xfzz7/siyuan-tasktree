@@ -3,8 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
 import { useDecisionLayout } from './decision-view'
-import { completedArchiveIds } from './archive'
-import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock } from './graph'
+import { archivedTaskIds } from './archive'
+import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock, isComplete } from './graph'
 import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport } from './graph'
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
 import { nodeID } from './av'
@@ -94,7 +94,7 @@ watch(() => decisionView.value ? cardData.value.groups : undefined, groups => {
   expanded.value = expanded.value.filter(id => visible.has(id))
   // Keep a completed task's details briefly usable so it can be archived
   // even when the current filter no longer plots its card.
-  if (selected.value && !visible.has(selected.value) && state.documents[selected.value]?.status !== 'done') selectNode('')
+  if (selected.value && !visible.has(selected.value) && !isComplete(state.documents[selected.value]?.status)) selectNode('')
 })
 const doc = computed(() => {
   const value = member.value && state.documents[member.value.docId]
@@ -106,9 +106,9 @@ const pending = computed(() => memberTree.value && member.value
   : { hard: [], soft: [] })
 const aggregates = computed(() => aggregateTasks(state.documents))
 const progress = computed(() => aggregates.value[selected.value])
-const archived = computed(() => tree.value ? completedArchiveIds(tree.value, id =>
-  state.documents[id]?.missing ? undefined : aggregates.value[id]?.status) : new Set<string>())
-const selectedArchived = computed(() => archived.value.has(selected.value))
+const archived = computed(() => tree.value ? archivedTaskIds(tree.value, id =>
+  state.documents[id]?.missing ? undefined : state.documents[id]?.status) : new Set<string>())
+const selectedArchived = computed(() => doc.value?.status === 'archived')
 watch([showArchived, archived], ([visible, hidden]) => {
   if (!visible && hidden.has(selected.value)) selectNode('')
   if (!visible && edge.value && (hidden.has(edge.value.source) || hidden.has(edge.value.target))) selectEdge('')
@@ -118,9 +118,9 @@ const incoming = computed(() => memberTree.value?.edges.filter(item => item.targ
 const outgoing = computed(() => memberTree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
 const execution = computed(() => executionByTree(state.workspace.trees, state.documents)[selected.value])
-const completed = computed(() => tree.value?.nodes.filter(node => state.documents[node.docId]?.status === 'done').length ?? 0)
-const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成' }
-const statuses: TaskStatus[] = ['todo', 'doing', 'done']
+const completed = computed(() => tree.value?.nodes.filter(node => isComplete(state.documents[node.docId]?.status)).length ?? 0)
+const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成', archived: '已归档' }
+const statuses = ['todo', 'doing', 'done'] as const
 const kindLabel = (kind: DependencyKind) => kind === 'hard' ? '硬依赖' : '软依赖'
 const titleOf = (id: string) => state.documents[id]?.title ?? tree.value?.nodes.find(node => node.docId === id)?.title ?? id
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -384,7 +384,7 @@ function saveViewport(position: Viewport) {
 function layout() {
   const requestedTree = treeId.value
   void run(async () => {
-    await props.model.arrange(requestedTree)
+    await props.model.arrange(requestedTree, showArchived.value)
     await nextTick()
     if (treeId.value === requestedTree) await canvas.value?.fit(0.1)
   })
@@ -407,7 +407,7 @@ function dateText(timestamp: number | undefined, hasTime = false) {
   return hasTime ? `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}` : day
 }
 
-function updateStatus(status: TaskStatus) {
+function updateStatus(status: Exclude<TaskStatus, 'archived'>) {
   if (!memberTree.value || (decisionView.value && status !== 'todo' && execution.value?.global.status !== 'executable')) return
   void run(() => props.model.changeStatus(memberTree.value!.id, selected.value, status))
 }
@@ -416,10 +416,16 @@ function toggleArchive() {
   const requestedTree = treeId.value
   const id = selected.value
   const hide = !selectedArchived.value
+  const compact = hide && !decisionView.value && !showArchived.value && !!tree.value?.layout
   void run(async () => {
-    await props.model.changeArchived(requestedTree, id, hide)
-    if (hide && !showArchived.value && requestedTree === treeId.value && id === selected.value) selectNode('')
+    await props.model.changeArchived(id, hide)
+    if (hide && !(decisionView.value ? showArchive.value : showArchived.value) && id === selected.value) selectNode('')
     showSuccess(hide ? '已归档' : '已取消归档')
+    // If the current canvas was arranged automatically, close its gap now.
+    // Leave manually positioned cards where the user put them.
+    if (compact && requestedTree === treeId.value && !decisionView.value) {
+      await props.model.arrange(requestedTree)
+    }
   })
 }
 
@@ -589,7 +595,7 @@ function confirmRemoval() {
             <template v-if="expanded.length">
               <h2>{{ expanded.length }} 个相邻任务</h2>
               <button v-for="id in expanded" :key="id" class="tt-relation" @click="selectNode(id)">
-                <span>{{ titleOf(id) }}</span><small>{{ statusLabels[aggregates[id]?.status ?? 'todo'] }}</small>
+                <span>{{ titleOf(id) }}</span><small>{{ statusLabels[state.documents[id]?.status ?? 'todo'] }}</small>
               </button>
             </template>
             <template v-else-if="member">
@@ -609,14 +615,14 @@ function confirmRemoval() {
                   </details>
                 </section>
                 <h3>状态</h3>
-                <p v-if="progress?.composite" class="tt-hint">{{ statusLabels[progress.status] }}</p>
+                <p v-if="selectedArchived || progress?.composite" class="tt-hint">{{ statusLabels[selectedArchived ? 'archived' : progress!.status] }}</p>
                 <div v-else class="tt-states">
                   <button v-for="status in statuses" :key="status" class="tt-btn" :aria-pressed="doc.status === status"
                     :disabled="busy || !!state.workspace.readOnlyReason || doc.status === status || (status !== 'todo' && (decisionView ? execution?.global.status !== 'executable' : !!pending.hard.length))"
                     @click="updateStatus(status)">{{ statusLabels[status] }}</button>
                 </div>
-                <div v-if="!allScope && (progress?.status === 'done' || selectedArchived)" class="tt-archive-actions">
-                  <span v-if="selectedArchived" class="tt-hint">已在当前树归档</span>
+                <div v-if="progress?.status === 'done' || selectedArchived" class="tt-archive-actions">
+                  <span v-if="selectedArchived" class="tt-hint">在所有任务树中隐藏</span>
                   <button class="tt-btn" :disabled="busy || !!state.workspace.readOnlyReason" @click="toggleArchive">{{ selectedArchived ? '取消归档' : '归档' }}</button>
                 </div>
                 <p class="tt-hint" v-if="!decisionView && pending.hard.length">存在未完成的硬依赖<span v-if="doc.status !== 'todo'">，当前执行状态与依赖约束冲突</span>。</p>

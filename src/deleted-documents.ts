@@ -9,7 +9,6 @@ export function pruneDeletedDocuments(workspace: Workspace, deleted: Set<string>
     tree.composition = tree.composition?.filter(edge => !deleted.has(edge.source) && !deleted.has(edge.target))
     tree.missingDocuments = tree.missingDocuments?.filter(doc => !deleted.has(doc.id))
     tree.excluded = tree.excluded?.filter(id => !deleted.has(id))
-    tree.archived = tree.archived?.filter(id => !deleted.has(id))
     tree.collapsed = tree.collapsed?.filter(id => !deleted.has(id))
     if (tree.childPositions) for (const id of deleted) delete tree.childPositions[id]
     if (tree.childKinds) for (const pair of Object.keys(tree.childKinds)) {

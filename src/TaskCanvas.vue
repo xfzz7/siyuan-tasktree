@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
-import { aggregateTasks, dependenciesFor, edgeId } from './graph'
+import { aggregateTasks, dependenciesFor, edgeId, isComplete } from './graph'
 import { projectCanvas } from './canvas-projection'
 import type { Point, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
@@ -106,7 +106,7 @@ const treeNodes = computed<GraphNode[]>(() => projection.value.visible.map(node 
   const composite = !!aggregate?.composite || projection.value.children.has(node.docId)
   let state = { label: '待办', tone: 'available', symbol: '◇' }
   if (!doc || doc.missing) state = { label: '文档不可用', tone: 'missing', symbol: '×' }
-  else if ((aggregate?.status ?? doc.status) === 'done') state = { label: pending.hard.length ? '已完成 · 存在依赖冲突' : '已完成', tone: 'done', symbol: '✓' }
+  else if (isComplete(aggregate?.status ?? doc.status)) state = { label: pending.hard.length ? '已完成 · 存在依赖冲突' : '已完成', tone: 'done', symbol: '✓' }
   else if (pending.hard.length) state = { label: (aggregate?.status ?? doc.status) === 'doing' ? '进行中 · 硬依赖冲突' : '待前置', tone: 'locked', symbol: '▣' }
   else if ((aggregate?.status ?? doc.status) === 'doing') state = { label: '进行中', tone: 'doing', symbol: '◐' }
   else if (pending.soft.length) state = { label: '有未完成的软依赖', tone: 'warn', symbol: '!' }
@@ -116,7 +116,7 @@ const treeNodes = computed<GraphNode[]>(() => projection.value.visible.map(node 
     const hints = level === 'overdue' ? ['逾期'] : level === 'urgent' ? ['临近截止'] : []
     if (hints.length) state.label += ` · ${hints.join(' · ')}`
   }
-  if (props.archived.has(node.docId)) state.label += ' · 已归档'
+  if (props.archived.has(node.docId)) state.label = '已归档'
   let focus: NodeAppearance['focus']
   if (props.selected) {
     focus = props.selected === node.docId ? 'active' : focusNeighbors.value.has(node.docId) ? 'related' : 'quiet'
@@ -160,7 +160,7 @@ const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group =
   const proxy = group.ids.length > 1 || group.ids[0] !== `${group.source}:${group.target}`
   const satisfied = group.ids.every(id => {
     const edge = props.tree.edges.find(item => edgeId(item) === id)!
-    return (aggregates.value[edge.source]?.status ?? props.documents[edge.source]?.status) === 'done'
+    return isComplete(aggregates.value[edge.source]?.status ?? props.documents[edge.source]?.status)
   })
   const stroke = satisfied ? 'var(--tt-edge-done)' : actual.kind === 'soft' ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
   const direct = !!props.selected && (group.source === props.selected || group.target === props.selected)

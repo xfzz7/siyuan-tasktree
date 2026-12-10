@@ -1,4 +1,6 @@
-export type TaskStatus = 'todo' | 'doing' | 'done'
+export type TaskStatus = 'todo' | 'doing' | 'done' | 'archived'
+
+export const isComplete = (status?: TaskStatus) => status === 'done' || status === 'archived'
 export type DependencyKind = 'soft' | 'hard'
 export type Point = { x: number; y: number }
 export type Viewport = Point & { zoom: number }
@@ -41,8 +43,6 @@ export interface TaskTree {
   // Keys are parent:child, independent of the dependency arrow.
   childKinds?: Record<string, DependencyKind>
   excluded?: string[]
-  // Native, per-tree presentation setting for completed tasks.
-  archived?: string[]
   // Last known hierarchy for unavailable automatic documents; never treated as live document data.
   missingDocuments?: TaskDocument[]
   hiddenEdgeCount?: number
@@ -91,7 +91,7 @@ export function aggregateTasks(documents: Record<string, TaskDocument>): Record<
       }
     } else {
       total = 1
-      done = Number(!documents[id].missing && documents[id].status === 'done')
+      done = Number(!documents[id].missing && isComplete(documents[id].status))
       doing = Number(!documents[id].missing && documents[id].status === 'doing')
     }
     visiting.delete(id)
@@ -375,5 +375,5 @@ export function parseWorkspace(raw: unknown): Workspace {
 // Progress is a per-tree summary of immediate children, independent of the parent's own status.
 export function childProgress(tree: TaskTree, id: string, documents: Record<string, TaskDocument>) {
   const children = (tree.composition ?? []).filter(edge => edge.target === id)
-  return { total: children.length, done: children.filter(edge => documents[edge.source]?.status === 'done').length }
+  return { total: children.length, done: children.filter(edge => isComplete(documents[edge.source]?.status)).length }
 }

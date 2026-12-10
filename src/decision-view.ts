@@ -4,7 +4,6 @@ import { projectDecisionInputs } from './decision-projection'
 import { calculateDecisions, urgencyCoordinate } from './decision'
 import { groupDecisionPoints } from './decision-layout'
 import type { PointGroup } from './decision-layout'
-import { archivedInEveryMembership } from './archive'
 import { matrixFrame } from './matrix-frame'
 
 export interface DecisionView {
@@ -36,10 +35,8 @@ export function useDecisionLayout(
     try { return { decisions: calculateDecisions(projection.value.tasks, projection.value.effective), error: '' } }
     catch (e) { return { decisions: undefined, error: e instanceof Error ? e.message : String(e) } }
   })
-  const archived = computed(() => {
-    const finished = new Set(projection.value.tasks.filter(task => task.finished).map(task => task.id))
-    return archivedInEveryMembership(active.value, id => finished.has(id) ? 'done' : undefined)
-  })
+  const archived = computed(() => new Set(projection.value.tasks.filter(task =>
+    task.finished && docs()[task.id]?.status === 'archived').map(task => task.id)))
   const groups = computed(() => {
     const p = projection.value
     const raw = mode.value === 'raw'

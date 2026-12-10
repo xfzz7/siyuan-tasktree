@@ -55,6 +55,20 @@ await newer.sync(loaded,docs,false);assert.equal(docs.get(doc).status,'done')
 await newer.setAttribute(kept,'importance','高')
 loaded=await newer.load();docs=await next.readTreeDocuments([doc,kept,removed]);await newer.sync(loaded,docs,false)
 assert.equal(docs.get(kept).attributes.importance,'高','native task attributes should survive upgrade and reload')
+if (process.env.TASKTREE_TEST_NATIVE_ARCHIVE === '1') {
+  await newer.setStatus(kept, 'done')
+  await newer.setStatus(kept, 'archived')
+  const native = (await api('av/getAttributeView',{id:schemaAfterUpgrade.tasks.avID,blockID:schemaAfterUpgrade.tasks.blockID})).av
+  const statusKey = native.keyValues.find(field=>field.key.id===schemaAfterUpgrade.tasks.status).key
+  assert.ok(statusKey.options.some(option=>option.name==='已归档'),'native cell creates the new status option without removing existing options')
+  for (const name of ['待办','进行中','已完成']) assert.ok(statusKey.options.some(option=>option.name===name))
+  loaded = await newer.load()
+  docs = await next.readTreeDocuments([doc,kept,removed]);await newer.sync(loaded,docs,false)
+  assert.equal(docs.get(kept).status,'archived','archived is read back from the native task status')
+  await newer.setStatus(kept, 'done')
+  console.log('PASS native archived status on preexisting status field')
+}
+
 const liveFetch=globalThis.fetch;let dangerousWrites=0
 globalThis.fetch=(url,opts)=>{
   if (String(url).includes('/api/av/getAttributeView')) return Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated unavailable'}),{headers:{'Content-Type':'application/json'}}))

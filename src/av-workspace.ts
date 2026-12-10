@@ -67,7 +67,7 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
     if (byTree.has(id)) throw new Error('TaskTree 数据库中存在重复的任务树 ID。')
     treeIDs.set(row.id, id)
     treeRows.set(id, row)
-    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])], archived: [...(schema.archived?.[id] ?? [])] })
+    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])] })
   }
   for (const row of allTaskRows.values()) {
     const block = row.cells.get(taskPrimary)?.block
@@ -250,12 +250,16 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   }]))
   const statusChanges: { id: string; before: TaskStatus; after: TaskStatus }[] = []
   for (const [id, aggregate] of Object.entries(aggregateTasks(input))) {
-    if (!aggregate.composite || statuses.get(id) === aggregate.status) continue
+    if (!aggregate.composite) continue
+    const before = statuses.get(id) ?? 'todo'
+    // A completed parent may be archived independently. Reopening a child
+    // makes the parent active again, so its computed status replaces archive.
+    const after = before === 'archived' && aggregate.status === 'done' ? 'archived' : aggregate.status
     const row = taskRows.get(id)
-    if (!row) continue
-    statusChanges.push({ id, before: statuses.get(id) ?? 'todo', after: aggregate.status })
-    set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[aggregate.status]))
-    statuses.set(id, aggregate.status)
+    if (!row || before === after) continue
+    statusChanges.push({ id, before, after })
+    set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[after]))
+    statuses.set(id, after)
   }
   if (schema.taskFields) {
     const fields = schema.taskFields
@@ -271,7 +275,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       if (option(row, fields.execution) !== desired.name) set(schema.tasks, row, fields.execution, selectCell(desired))
       if (fields.board) {
         const name = boardStatus(statuses.get(id) ?? 'todo', result.status)
-        const colors = { 已完成: '1', 被阻塞: '6', 进行中: '3', 可开始: '4' }
+        const colors = { 已归档: '7', 已完成: '1', 被阻塞: '6', 进行中: '3', 可开始: '4' }
         const board = name ? { name, color: colors[name] } : undefined
         if (option(row, fields.board) !== board?.name) set(schema.tasks, row, fields.board, board ? selectCell(board) : { type: 'select', mSelect: [] })
       }
@@ -335,7 +339,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     const removed = [...current.treeRows].filter(([id]) => !keepTrees.has(id)).map(([, row]) => row.id)
     if (removed.length) operations.push(removeRows(schema.trees, removed))
   }
-  return { operations, statuses, statusChanges, effective, treeRows }
+  return { operations, statuses, statusChanges }
 }
 
 export function avWorkspace(plugin: string) {
@@ -641,10 +645,9 @@ export function avWorkspace(plugin: string) {
     const existingTaskRows = [...current.tasks.values()].filter(row => rowIDs.has(row.id)).map(row => row.id)
     if (existingTaskRows.length) operations.push(removeRows(schema.tasks, existingTaskRows))
     pruneDeletedDocuments(workspace, deleted)
-    const excluded = treeSetting(workspace, 'excluded')
-    const archived = treeSetting(workspace, 'archived')
-    const attributesChanged = !sameTreeSetting(schema.excluded, excluded) || !sameTreeSetting(schema.archived, archived)
-    const nextSchema = attributesChanged ? { ...schema, excluded, archived } : schema
+    const excluded = excludedByTree(workspace)
+    const attributesChanged = !sameTreeSetting(schema.excluded, excluded)
+    const nextSchema = attributesChanged ? { ...schema, excluded } : schema
     if (attributesChanged) {
       await assertCurrentSchema()
       operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
@@ -655,12 +658,12 @@ export function avWorkspace(plugin: string) {
     return deleted
   }
 
-  function treeSetting(workspace: Workspace, key: 'excluded' | 'archived') {
-    return Object.fromEntries(workspace.trees.filter(tree => tree[key]?.length)
-      .map(tree => [tree.id, [...new Set(tree[key])].sort()] as const).sort(([a], [b]) => a.localeCompare(b)))
+  function excludedByTree(workspace: Workspace) {
+    return Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length)
+      .map(tree => [tree.id, [...new Set(tree.excluded)].sort()] as const).sort(([a], [b]) => a.localeCompare(b)))
   }
 
-  function sameTreeSetting(a: Schema['archived'], b: Schema['archived']) {
+  function sameTreeSetting(a: Schema['excluded'], b: Schema['excluded']) {
     const keys = new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])
     return [...keys].every(id => sameSet(a?.[id] ?? [], b?.[id] ?? []))
   }
@@ -712,18 +715,10 @@ export function avWorkspace(plugin: string) {
       }
       const deleted = await cleanupDeleted(workspace, docs)
       for (const id of deleted) docs.delete(id)
-      const { operations, statuses, effective, treeRows } = planUpdates(schema, current, workspace, docs, writeSources, false)
-      // Reopening from any tree or from the native task list removes the
-      // archive flag after a trusted read, including for a reopened aggregate.
-      for (const tree of workspace.trees) if (tree.archived?.length) {
-        const treeItem = treeRows.get(tree.id)?.id
-        tree.archived = [...new Set(tree.archived)].filter(id =>
-          docs.has(id) && statuses.get(id) === 'done' && treeItem && effective.get(id)?.includes(treeItem))
-      }
-      const archived = treeSetting(workspace, 'archived')
-      const excluded = writeSources ? treeSetting(workspace, 'excluded') : schema.excluded
-      const attributesChanged = !sameTreeSetting(schema.excluded, excluded) || !sameTreeSetting(schema.archived, archived)
-      const nextSchema = attributesChanged ? { ...schema, excluded, archived } : schema
+      const { operations, statuses } = planUpdates(schema, current, workspace, docs, writeSources, false)
+      const excluded = writeSources ? excludedByTree(workspace) : schema.excluded
+      const attributesChanged = !sameTreeSetting(schema.excluded, excluded)
+      const nextSchema = attributesChanged ? { ...schema, excluded } : schema
       if (attributesChanged) operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
       const beforeWrite = await documentValidity([...docs.keys()])
       if ([...beforeWrite.values()].some(state => state !== 'exists')) {
@@ -737,8 +732,8 @@ export function avWorkspace(plugin: string) {
       await transaction(operations)
       if (attributesChanged) {
         const checked = await readSchema(schema.docID)
-        if (!sameTreeSetting(checked.archived, archived) || !sameTreeSetting(checked.excluded, excluded)) {
-          throw new Error('TaskTree 归档或排除规则写入未能确认，请刷新后重试。')
+        if (!sameTreeSetting(checked.excluded, excluded)) {
+          throw new Error('TaskTree 排除规则写入未能确认，请刷新后重试。')
         }
         schema = checked
       }

@@ -1,9 +1,8 @@
 import type { TaskStatus, TaskTree } from './graph'
 
-/** A tree's archive is only a visibility choice; never feed this into execution or aggregation. */
-export function completedArchiveIds(tree: TaskTree, statuses: (id: string) => TaskStatus | undefined) {
-  const members = new Set(tree.nodes.map(node => node.docId))
-  return new Set((tree.archived ?? []).filter(id => members.has(id) && statuses(id) === 'done'))
+/** Archived is a native task status, independent of tree membership. */
+export function archivedTaskIds(tree: TaskTree, statuses: (id: string) => TaskStatus | undefined) {
+  return new Set(tree.nodes.filter(node => statuses(node.docId) === 'archived').map(node => node.docId))
 }
 
 export function withoutArchived(tree: TaskTree, hidden: ReadonlySet<string>): TaskTree {
@@ -24,14 +23,4 @@ export function withoutArchived(tree: TaskTree, hidden: ReadonlySet<string>): Ta
     return retained.has(target) && !seen.has(target) ? [{ source: edge.source, target }] : []
   })
   return { ...tree, nodes, composition, edges: tree.edges.filter(edge => retained.has(edge.source) && retained.has(edge.target)) }
-}
-
-export function archivedInEveryMembership(trees: TaskTree[], statuses: (id: string) => TaskStatus | undefined) {
-  const archived = new Set<string>(), visible = new Set<string>()
-  for (const tree of trees) {
-    const ids = completedArchiveIds(tree, statuses)
-    for (const node of tree.nodes) (ids.has(node.docId) ? archived : visible).add(node.docId)
-  }
-  for (const id of visible) archived.delete(id)
-  return archived
 }

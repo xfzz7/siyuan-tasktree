@@ -3,6 +3,7 @@ import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, remo
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { layoutGraph } from './layout'
+import { archivedTaskIds, withoutArchived } from './archive'
 import type { TaskAttributes } from './task-attributes'
 
 export interface Persistence {
@@ -220,11 +221,15 @@ export function createWorkspace(storage: Persistence) {
     captureView(tree)
   }
 
-  async function arrange(id: string) {
+  async function arrange(id: string, showArchived = false) {
     const tree = viewTree(id)
-    const { positions, routes } = await layoutGraph(tree)
+    // Both the renderer and ELK use the same visible graph. Keep the real
+    // dependencies and the last positions of hidden cards untouched.
+    const visual = showArchived ? tree : withoutArchived(tree, archivedTaskIds(tree, doc => state.documents[doc]?.status))
+    if (!visual.nodes.length) return
+    const { positions, routes } = await layoutGraph(visual)
     for (const [docId, point] of positions) saveNodePosition(tree, docId, point)
-    const arranged = { ...tree, nodes: tree.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
+    const arranged = { ...visual, nodes: visual.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
     tree.layout = { key: layoutKey(arranged), routes }
     captureView(tree)
   }
@@ -246,7 +251,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  function changeStatus(treeId: string, id: string, status: TaskStatus) {
+  function changeStatus(treeId: string, id: string, status: Exclude<TaskStatus, 'archived'>) {
     return serialize(async () => {
       const workspace = await storage.load()
       if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
@@ -272,21 +277,20 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  function changeArchived(treeId: string, id: string, archived: boolean) {
+  function changeArchived(id: string, archive: boolean) {
     return serialize(async () => {
       const workspace = await storage.load()
       if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
-      const tree = workspace.trees.find(item => item.id === treeId)
-      if (!tree) throw new Error('这张任务树已不存在。')
       const index = await documentIndex(workspace)
       await storage.sync(workspace, index, false)
-      if (archived && (index.get(id)?.status !== 'done' || !withSubtasks(tree, [...index.values()]).nodes.some(node => node.docId === id))) {
-        throw new Error('只能归档这张任务树里已完成的任务。')
+      const doc = index.get(id)
+      if (!doc || doc.missing || !workspace.trees.some(tree => withSubtasks(tree, [...index.values()]).nodes.some(node => node.docId === id))) {
+        throw new Error('这项任务已不可用。')
       }
-      const ids = new Set(tree.archived ?? [])
-      if (archived) ids.add(id)
-      else ids.delete(id)
-      tree.archived = [...ids]
+      if (doc.status !== (archive ? 'done' : 'archived')) {
+        throw new Error(archive ? '只能归档已完成的任务。' : '这项任务未归档。')
+      }
+      await storage.setStatus(id, archive ? 'archived' : 'done')
       await storage.sync(workspace, index, false)
       publish(workspace, [...index.values()])
     })

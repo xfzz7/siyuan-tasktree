@@ -3,7 +3,8 @@ import type { TaskDocument, TaskTree } from './graph.ts'
 import type { TaskStatus } from './graph.ts'
 
 export type Executability = 'executable' | 'blocked' | 'not-applicable'
-export function boardStatus(status: TaskStatus, execution: Executability): '已完成' | '被阻塞' | '进行中' | '可开始' | undefined {
+export function boardStatus(status: TaskStatus, execution: Executability): '已归档' | '已完成' | '被阻塞' | '进行中' | '可开始' | undefined {
+  if (status === 'archived') return '已归档'
   if (status === 'done') return '已完成'
   if (execution === 'blocked') return '被阻塞'
   if (execution === 'not-applicable') return undefined
