@@ -7,6 +7,7 @@ import { projectCanvas } from './canvas-projection'
 import type { Point, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
+import { urgency } from './execution'
 
 const props = defineProps<{
   tree: TaskTree
@@ -73,6 +74,12 @@ const incomingNodes = computed<GraphNode[]>(() => projection.value.visible.map(n
   else if (pending.hard.length) state = { label: (aggregate?.status ?? doc.status) === 'doing' ? '进行中 · 硬依赖冲突' : '待办 · 硬依赖待完成', tone: 'locked', symbol: '▣' }
   else if ((aggregate?.status ?? doc.status) === 'doing') state = { label: '进行中', tone: 'doing', symbol: '◐' }
   else if (pending.soft.length) state = { label: '有未完成的软依赖', tone: 'warn', symbol: '!' }
+  if (doc && !doc.missing) {
+    const due = doc.attributes?.due
+    const level = urgency(due && { timestamp: due.end ?? due.timestamp, hasTime: due.hasTime })
+    const hints = [doc.attributes?.importance && `重要性${doc.attributes.importance}`, level === 'overdue' ? '逾期' : level === 'urgent' ? '临近截止' : ''].filter(Boolean)
+    if (hints.length) state.label += ` · ${hints.join(' · ')}`
+  }
   let focus: NodeAppearance['focus']
   if (props.selected) {
     focus = props.selected === node.docId ? 'active' : focusNeighbors.value.has(node.docId) ? 'related' : 'quiet'

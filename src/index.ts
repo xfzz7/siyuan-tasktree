@@ -17,6 +17,7 @@ export default class TaskTreePlugin extends Plugin {
   private readonly mounts = new Map<Element, VueApp>()
   private readonly selection = reactive({ treeId: '', docId: '', revision: 0 })
   private timer?: number
+  private lastBackgroundRefresh = 0
   private mobileDialog?: Dialog
   private readonly mobile = ['mobile', 'browser-mobile'].includes(getFrontend())
   private workbenchTab?: Awaited<ReturnType<typeof openTab>>
@@ -60,6 +61,9 @@ export default class TaskTreePlugin extends Plugin {
     this.eventBus.on('open-menu-doctree', this.onDocTree)
     this.eventBus.on('click-editortitleicon', this.onEditorTitle)
     this.eventBus.on('ws-main', this.onKernelEvent)
+    // Enabling a plugin after the layout is already ready must also initialize
+    // its database; onLayoutReady is not guaranteed to run in that case.
+    void model.refresh()
   }
 
   onLayoutReady() {
@@ -67,7 +71,11 @@ export default class TaskTreePlugin extends Plugin {
     void this.model.refresh()
     window.addEventListener('focus', this.refresh)
     this.timer = window.setInterval(() => {
-      if (this.mounts.size && document.visibilityState === 'visible') this.refresh()
+      if (document.visibilityState !== 'visible') return
+      if (this.mounts.size || Date.now() - this.lastBackgroundRefresh >= 60000) {
+        this.lastBackgroundRefresh = Date.now()
+        this.refresh()
+      }
     }, 8000)
   }
 

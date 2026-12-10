@@ -31,6 +31,29 @@ test('a deletion event arriving during refresh schedules another serialized load
   strictEqual(syncs, 2)
 })
 
+test('two workspace instances serialize their refreshes through the shared lock', async () => {
+  const prior = Object.getOwnPropertyDescriptor(navigator, 'locks')
+  let queue = Promise.resolve(), active = 0, maximum = 0
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request(_name: string, operation: () => Promise<void>) {
+      const result = queue.then(operation)
+      queue = result.catch(() => undefined)
+      return result
+    },
+  } })
+  const storage = {
+    async load() { active++; maximum = Math.max(maximum, active); await new Promise(resolve => setTimeout(resolve, 10)); return { version: 1, trees: [] } },
+    async sync() { active-- }, async setStatus() {}, dashboardID() { return '' },
+  }
+  try {
+    await Promise.all([createWorkspace(storage).refresh(), createWorkspace(storage).refresh()])
+    strictEqual(maximum, 1)
+  } finally {
+    if (prior) Object.defineProperty(navigator, 'locks', prior)
+    else delete (navigator as Navigator & { locks?: LockManager }).locks
+  }
+})
+
 test('canvas actions change only in-memory view state', async () => {
   let writes = 0
   const storage = {

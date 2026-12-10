@@ -3,11 +3,13 @@ import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, remo
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { layoutGraph } from './layout'
+import type { TaskAttributes } from './task-attributes'
 
 export interface Persistence {
   load(): Promise<Workspace>
   sync(workspace: Workspace, documents: Map<string, TaskDocument>, writeSources: boolean): Promise<void>
   setStatus(id: string, status: TaskStatus): Promise<void>
+  setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]): Promise<void>
   dashboardID(): string
   requestInitialization?(): void
 }
@@ -107,6 +109,7 @@ export function createWorkspace(storage: Persistence) {
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
     return serialize(async () => {
       const draft = await storage.load()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
       await change(draft)
       const documents = await documentIndex(draft)
       await storage.sync(draft, documents, true)
@@ -246,6 +249,7 @@ export function createWorkspace(storage: Persistence) {
   function changeStatus(treeId: string, id: string, status: TaskStatus) {
     return serialize(async () => {
       const workspace = await storage.load()
+      if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
       const tree = workspace.trees.find(item => item.id === treeId)
       if (!tree) throw new Error('这张任务树已不存在。')
       const index = await documentIndex(workspace)
@@ -268,7 +272,15 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
+  function changeAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
+    return serialize(async () => {
+      await storage.load()
+      await storage.setAttribute(id, field, value)
+      await load()
+    })
+  }
+
+  return { state, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeAttribute, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>
