@@ -2,9 +2,9 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
-import { aggregateTasks, dependenciesFor, edgeId, isComplete } from './graph'
+import { dependenciesFor, edgeId, isComplete } from './graph'
 import { projectCanvas } from './canvas-projection'
-import type { Point, TaskDocument, TaskTree, Viewport } from './graph'
+import type { Point, TaskAggregate, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
 import { urgency } from './execution'
@@ -16,6 +16,7 @@ import type { DecisionView } from './decision-view'
 const props = defineProps<{
   tree: TaskTree
   documents: Record<string, TaskDocument>
+  aggregates: Record<string, TaskAggregate>
   selected: string
   selectedEdge: string
   archived: ReadonlySet<string>
@@ -94,12 +95,11 @@ const focusNeighbors = computed(() => {
 
 const visualTree = computed(() => props.showArchived ? props.tree : withoutArchived(props.tree, props.archived))
 const projection = computed(() => projectCanvas(visualTree.value))
-const aggregates = computed(() => aggregateTasks(props.documents))
 
 const treeNodes = computed<GraphNode[]>(() => projection.value.visible.map(node => {
   const doc = props.documents[node.docId]
-  const pending = dependenciesFor(props.tree, node.docId, props.documents, aggregates.value)
-  const aggregate = aggregates.value[node.docId]
+  const pending = dependenciesFor(props.tree, node.docId, props.documents, props.aggregates)
+  const aggregate = props.aggregates[node.docId]
   const box = projection.value.boxes.get(node.docId)!
   const parentId = projection.value.parent.get(node.docId)
   const parentBox = parentId ? projection.value.boxes.get(parentId) : undefined
@@ -160,7 +160,7 @@ const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group =
   const proxy = group.ids.length > 1 || group.ids[0] !== `${group.source}:${group.target}`
   const satisfied = group.ids.every(id => {
     const edge = props.tree.edges.find(item => edgeId(item) === id)!
-    return isComplete(aggregates.value[edge.source]?.status ?? props.documents[edge.source]?.status)
+    return isComplete(props.aggregates[edge.source]?.status ?? props.documents[edge.source]?.status)
   })
   const stroke = satisfied ? 'var(--tt-edge-done)' : actual.kind === 'soft' ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
   const direct = !!props.selected && (group.source === props.selected || group.target === props.selected)

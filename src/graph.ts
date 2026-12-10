@@ -65,38 +65,70 @@ export interface TaskAggregate {
   composite: boolean
 }
 
-// The caller supplies the global set of valid task documents, not a canvas
-// projection. The nearest valid task ancestor is its composition parent.
-export function aggregateTasks(documents: Record<string, TaskDocument>): Record<string, TaskAggregate> {
-  const children = new Map<string, string[]>()
-  for (const doc of Object.values(documents)) {
-    const parent = [...(doc.ancestors ?? [])].reverse().find(id => id !== doc.id && documents[id])
-    if (parent) children.set(parent, [...(children.get(parent) ?? []), doc.id])
+// Use membership projections before presentation filters such as folding and
+// archive. A retained native row alone is not a composition relationship.
+export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: readonly TaskTree[]): Record<string, TaskAggregate> {
+  const children = new Map<string, Set<string>>()
+  const parents = new Map<string, string>()
+  let sharedDescendants = false
+  function addChild(parent: string, child: string) {
+    if (parent === child || !documents[parent] || !documents[child]) return
+    const existingParent = parents.get(child)
+    if (existingParent && existingParent !== parent) sharedDescendants = true
+    parents.set(child, parent)
+    const nested = children.get(parent) ?? new Set<string>()
+    nested.add(child)
+    children.set(parent, nested)
+  }
+  if (trees) {
+    for (const tree of trees) for (const { source, target } of tree.composition ?? []) addChild(target, source)
+  } else {
+    for (const doc of Object.values(documents)) {
+      const parent = [...(doc.ancestors ?? [])].reverse().find(id => id !== doc.id && documents[id])
+      if (parent) addChild(parent, doc.id)
+    }
   }
   const result: Record<string, TaskAggregate> = {}
   const visiting = new Set<string>()
+  const uniqueLeaves = new Map<string, Set<string>>()
   function calculate(id: string): TaskAggregate {
     if (result[id]) return result[id]
     // Malformed document hierarchy must not cause an infinite recursion.
     if (visiting.has(id)) throw new Error('任务文档层级包含循环。')
     visiting.add(id)
-    const nested = children.get(id) ?? []
+    const nested = children.get(id)
     let total = 0, done = 0, doing = 0
-    if (nested.length) {
+    if (nested?.size) {
+      // Different trees can connect the same leaf both through an intermediate
+      // task and directly to an ancestor. Count that document only once.
+      const leaves = sharedDescendants ? new Set<string>() : undefined
       for (const child of nested) {
         const value = calculate(child)
-        total += value.total
-        done += value.done
-        doing += value.doing
+        if (leaves) {
+          for (const leaf of uniqueLeaves.get(child)!) leaves.add(leaf)
+        } else {
+          total += value.total
+          done += value.done
+          doing += value.doing
+        }
+      }
+      if (leaves) {
+        uniqueLeaves.set(id, leaves)
+        total = leaves.size
+        for (const leaf of leaves) {
+          done += Number(!documents[leaf].missing && isComplete(documents[leaf].status))
+          doing += Number(!documents[leaf].missing && documents[leaf].status === 'doing')
+        }
       }
     } else {
+      if (sharedDescendants) uniqueLeaves.set(id, new Set([id]))
       total = 1
       done = Number(!documents[id].missing && isComplete(documents[id].status))
       doing = Number(!documents[id].missing && documents[id].status === 'doing')
     }
     visiting.delete(id)
     const status: TaskStatus = done === total ? 'done' : done || doing ? 'doing' : 'todo'
-    return result[id] = { total, done, doing, percent: total ? done / total * 100 : 0, status, composite: nested.length > 0 }
+    return result[id] = { total, done, doing, percent: total ? done / total * 100 : 0, status, composite: !!nested?.size }
   }
   for (const id of Object.keys(documents)) calculate(id)
   return result

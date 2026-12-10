@@ -259,14 +259,16 @@ export function createWorkspace(storage: Persistence) {
       if (!tree) throw new Error('这张任务树已不存在。')
       const index = await documentIndex(workspace)
       await storage.sync(workspace, index, false)
-      const graph = withSubtasks(tree, [...index.values()])
+      const projected = workspace.trees.map(item => withSubtasks(item, [...index.values()]))
+      const graph = projected.find(item => item.id === tree.id)!
       if (!graph.nodes.some(node => node.docId === id)) throw new Error('这张任务树中已没有该节点。')
       const documents = Object.fromEntries(index)
       if (!documents[id]) throw new Error('找不到这篇思源文档。')
       const global = Object.fromEntries(workspace.trees.flatMap(item => item.missingDocuments ?? []).map(doc => [doc.id, { ...doc, status: 'todo' as const, missing: true as const }]))
       Object.assign(global, documents)
-      if (aggregateTasks(global)[id]?.composite) throw new Error('聚合任务状态由子任务计算，请修改原子任务的状态。')
-      if (status !== 'todo' && status !== documents[id].status && dependenciesFor(graph, id, global).hard.length) {
+      const summaries = aggregateTasks(global, projected)
+      if (summaries[id]?.composite) throw new Error('聚合任务状态由子任务计算，请修改原子任务的状态。')
+      if (status !== 'todo' && status !== documents[id].status && dependenciesFor(graph, id, global, summaries).hard.length) {
         throw new Error('请先完成当前树中的硬依赖。')
       }
       await storage.setStatus(id, status)

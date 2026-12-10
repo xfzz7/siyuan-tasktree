@@ -1,5 +1,5 @@
 import { aggregateTasks, dependenciesFor } from './graph.ts'
-import type { TaskDocument, TaskTree } from './graph.ts'
+import type { TaskAggregate, TaskDocument, TaskTree } from './graph.ts'
 import type { TaskStatus } from './graph.ts'
 
 export type Executability = 'executable' | 'blocked' | 'not-applicable'
@@ -15,9 +15,8 @@ export interface ExecutionResult { status: Executability; blockers: Blocker[] }
 
 /** Trees must be projected with withSubtasks before calculating execution. */
 export function executionByTree(
-  trees: TaskTree[], documents: Record<string, TaskDocument>,
+  trees: TaskTree[], documents: Record<string, TaskDocument>, summaries: Record<string, TaskAggregate> = aggregateTasks(documents, trees),
 ): Record<string, { global: ExecutionResult; local: Record<string, ExecutionResult> }> {
-  const summaries = aggregateTasks(documents)
   const results: Record<string, { global: ExecutionResult; local: Record<string, ExecutionResult> }> = {}
   for (const tree of trees) for (const node of tree.nodes) {
     const document = documents[node.docId]

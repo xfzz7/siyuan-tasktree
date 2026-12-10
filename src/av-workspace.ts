@@ -176,13 +176,15 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   const explicit = new Map<string, string[]>()
   const effective = new Map<string, string[]>()
   const required = new Map<string, string>()
-  // Exclusion is a per-tree presentation/membership choice. It must not remove
-  // descendants from the shared composition of a task that is still in a tree.
+  // Keep source rows for excluded descendants so an explicit re-add retains
+  // their data. Only effective tree composition contributes to aggregation.
+  const projected: TaskTree[] = []
   const globalTasks = new Map<string, TaskDocument>()
   const targetEdges = new Map<string, { edge: StoredEdge; effective: boolean }>()
   for (const tree of workspace.trees) {
     const treeItem = treeRows.get(tree.id)!.id
     const graph = withSubtasks(tree, [...docs.values()])
+    projected.push(graph)
     const globalGraph = withSubtasks({ ...tree, excluded: [] }, [...docs.values()])
     const missing = new Map((tree.missingDocuments ?? []).map(doc => [doc.id, doc]))
     for (const node of globalGraph.nodes) {
@@ -249,7 +251,8 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     ...doc, status: doc.missing ? 'todo' : statuses.get(id) ?? 'todo',
   }]))
   const statusChanges: { id: string; before: TaskStatus; after: TaskStatus }[] = []
-  for (const [id, aggregate] of Object.entries(aggregateTasks(input))) {
+  const aggregates = aggregateTasks(input, projected)
+  for (const [id, aggregate] of Object.entries(aggregates)) {
     if (!aggregate.composite) continue
     const before = statuses.get(id) ?? 'todo'
     // A completed parent may be archived independently. Reopening a child
@@ -263,9 +266,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   }
   if (schema.taskFields) {
     const fields = schema.taskFields
-    const projected = workspace.trees.map(tree => withSubtasks(tree, [...docs.values()]))
-    const execution = executionByTree(projected, input)
-    const aggregate = aggregateTasks(input)
+    const execution = executionByTree(projected, input, aggregates)
     const executionOptions = { executable: { name: '可执行', color: '4' }, blocked: { name: '被阻塞', color: '6' }, 'not-applicable': { name: '不适用', color: '1' } }
     const urgencyOptions = { overdue: { name: '逾期', color: '6' }, urgent: { name: '紧急', color: '5' }, approaching: { name: '临近', color: '3' }, later: { name: '暂不紧急', color: '1' } }
     for (const [id, row] of taskRows) {
@@ -285,7 +286,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       const level = urgency(due && { timestamp: due.end ?? due.timestamp, hasTime: due.hasTime })
       const choice = level === 'unset' ? undefined : urgencyOptions[level]
       if (option(row, fields.urgency) !== choice?.name) set(schema.tasks, row, fields.urgency, choice ? selectCell(choice) : { type: 'select', mSelect: [] })
-      const composite = !!aggregate[id]?.composite
+      const composite = !!aggregates[id]?.composite
       if (Boolean(row.cells.get(fields.composite)?.checkbox?.checked) !== composite) set(schema.tasks, row, fields.composite, checkboxCell(composite))
     }
   }

@@ -101,10 +101,10 @@ const doc = computed(() => {
   return value && !value.missing ? value : undefined
 })
 const edge = computed(() => tree.value?.edges.find(item => edgeId(item) === selectedEdge.value))
+const aggregates = computed(() => aggregateTasks(state.documents, state.workspace.trees))
 const pending = computed(() => memberTree.value && member.value
-  ? dependenciesFor(memberTree.value, member.value.docId, state.documents)
+  ? dependenciesFor(memberTree.value, member.value.docId, state.documents, aggregates.value)
   : { hard: [], soft: [] })
-const aggregates = computed(() => aggregateTasks(state.documents))
 const progress = computed(() => aggregates.value[selected.value])
 const archived = computed(() => tree.value ? archivedTaskIds(tree.value, id =>
   state.documents[id]?.missing ? undefined : state.documents[id]?.status) : new Set<string>())
@@ -117,7 +117,7 @@ const deadlocked = computed(() => !!tree.value && hasExecutionDeadlock(tree.valu
 const incoming = computed(() => memberTree.value?.edges.filter(item => item.target === selected.value) ?? [])
 const outgoing = computed(() => memberTree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
-const execution = computed(() => executionByTree(state.workspace.trees, state.documents)[selected.value])
+const execution = computed(() => executionByTree(state.workspace.trees, state.documents, aggregates.value)[selected.value])
 const completed = computed(() => tree.value?.nodes.filter(node => isComplete(state.documents[node.docId]?.status)).length ?? 0)
 const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成', archived: '已归档' }
 const statuses = ['todo', 'doing', 'done'] as const
@@ -572,7 +572,7 @@ function confirmRemoval() {
       <template v-else>
         <div class="tt-body" :data-layout="decisionView ? 'matrix' : 'tree'">
           <div class="tt-graph">
-            <TaskCanvas ref="canvas" :tree="tree ?? emptyTree" :documents="state.documents"
+            <TaskCanvas ref="canvas" :tree="tree ?? emptyTree" :documents="state.documents" :aggregates="aggregates"
               :matrix="decisionView ? cardData : undefined" :matrix-key="allScope ? 'all' : treeId"
               :selected="selected" :selected-edge="selectedEdge" :mobile="mobile" :archived="archived" :show-archived="showArchived"
               @select="selectNode" @cluster="chooseCluster" @select-edge="selectEdge" @open="open" @connect="connect"
@@ -730,7 +730,7 @@ function confirmRemoval() {
       <template v-else-if="mode === 'remove-node' || mode === 'delete-tree'">
         <p>{{ mode === 'delete-tree' ? `将删除「${deletingTree?.name ?? ''}」及其连线。` :
           '从当前树移除此任务及其自动加入的子任务。单独加入这棵树的子任务会保留。' }}</p>
-        <p>这不会删除思源文档。独立任务退出最后一棵树后通常会从总库移除；仍参与父任务进度的子任务会保留。</p>
+        <p>这不会删除思源文档。从所有任务树移除的子任务不再计入父任务进度。</p>
         <button class="tt-btn tt-danger" :disabled="busy" @click="confirmRemoval">确认{{ mode === 'delete-tree' ? '删除' : '移除' }}</button>
       </template>
     </dialog>

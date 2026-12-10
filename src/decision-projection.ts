@@ -7,8 +7,8 @@ import type { DecisionTask } from './decision.ts'
 export interface MatrixEdge extends Dependency { treeIds: string[] }
 /** Build once from the complete scope; never filter on executability before scoring. */
 export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], documents: Record<string, TaskDocument>) {
-  const aggregates = aggregateTasks(documents)
-  const execution = executionByTree(allTrees, documents)
+  const aggregates = aggregateTasks(documents, allTrees)
+  const execution = executionByTree(allTrees, documents, aggregates)
   const ids = new Set(trees.flatMap(tree => tree.nodes.map(node => node.docId)))
   const tasks: DecisionTask[] = [...ids].sort().flatMap(id => {
     const doc = documents[id]
