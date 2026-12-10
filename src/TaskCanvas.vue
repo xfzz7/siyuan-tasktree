@@ -10,7 +10,7 @@ import { taskNodeSize } from './layout'
 import { urgency } from './execution'
 import { withoutArchived } from './archive'
 import DecisionAxes from './DecisionAxes.vue'
-import { matrixFrame } from './decision-view'
+import { matrixFrame, matrixViewport } from './matrix-frame'
 import type { DecisionView } from './decision-view'
 
 const props = defineProps<{
@@ -72,6 +72,7 @@ watch(layoutKey, async (key, previous, onCleanup) => {
   if (cancelled) return
   const viewport = viewports.get(key) ?? (!props.matrix ? props.tree.viewport : undefined)
   if (viewport) await flow.setViewport(viewport)
+  else if (props.matrix) await fitMatrix()
   else await flow.fitView({ padding: .12, maxZoom: 1.1 })
   if (!cancelled) changingLayout = false
 })
@@ -260,8 +261,18 @@ function stopDrag({ node }: NodeDragEvent) {
   }
   emit('moveMany', positions, () => { dragging.value = false })
 }
+async function fitMatrix(duration = 0) {
+  const size = flow?.vueFlowRef.value?.getBoundingClientRect()
+  const viewport = size && matrixViewport(size.width, size.height)
+  if (!flow || !viewport) return false
+  return flow.setViewport(viewport, { duration })
+}
+function initFlow(store: VueFlowStore) {
+  flow = store
+  if (props.matrix) requestAnimationFrame(() => { if (props.matrix) void fitMatrix() })
+}
 async function fit(padding = 0.14) {
-  if (flow && await flow.fitView({ padding, maxZoom: 1.15, duration: 180 })) {
+  if (flow && await (props.matrix ? fitMatrix(160) : flow.fitView({ padding, maxZoom: 1.15, duration: 180 }))) {
     saveViewport(flow.getViewport())
   }
 }
@@ -277,10 +288,10 @@ defineExpose({ fit })
   <VueFlow v-model:nodes="nodes" :edges="edges"
     :style="{ '--tt-node-width': taskNodeSize.width + 'px', '--tt-node-height': taskNodeSize.height + 'px' }"
     :default-viewport="mobile ? { x: 0, y: 0, zoom: 1 } : tree.viewport ?? { x: 72, y: 64, zoom: 1 }"
-    :fit-view-on-init="true"
+    :fit-view-on-init="!matrix"
     :min-zoom="0.15" :max-zoom="2" :delete-key-code="null" :multi-selection-key-code="null"
     :nodes-draggable="!matrix" :nodes-connectable="!matrix" :zoom-on-double-click="false" :edges-updatable="false"
-    @init="store => flow = store"
+    @init="initFlow"
     @connect="connection => emit('connect', connection)"
     @connect-start="connecting = true"
     @connect-end="connecting = false"

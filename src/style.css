@@ -434,3 +434,7 @@
 .tt-inline-editor { margin-top: 12px; color: var(--tt-muted); }
 .tt-inline-editor summary { cursor: pointer; font-size: 12px; }
 .tt-inline-editor[open] summary { margin-bottom: 7px; }
+
+.tt-confirmation { display: flex; align-items: center; gap: 7px; padding: 7px 12px; margin: 0;
+  border: 1px solid color-mix(in srgb, var(--tt-done-ink) 26%, var(--tt-rule)); border-radius: 9px;
+  color: var(--tt-done-ink); background: var(--tt-done-fill); box-shadow: 0 4px 14px var(--tt-shadow); }

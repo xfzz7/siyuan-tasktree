@@ -51,6 +51,13 @@ const deletingTree = ref<{ id: string; name: string }>()
 const dependencyTarget = ref('')
 const dependencyKind = ref<DependencyKind>('soft')
 const notice = ref('')
+const success = ref('')
+let successTimer: ReturnType<typeof setTimeout> | undefined
+function showSuccess(text: string) {
+  success.value = text
+  clearTimeout(successTimer)
+  successTimer = setTimeout(() => { success.value = '' }, 3000)
+}
 const dismissedError = ref(false)
 watch(() => state.error, () => { dismissedError.value = false })
 const visibleError = computed(() => dismissedError.value ? '' : state.error)
@@ -129,6 +136,7 @@ function selectTree(id: string) {
   showArchived.value = false
   selectNode('')
   notice.value = ''
+  success.value = ''
 }
 async function startRename(item: TaskTree) {
   editingTree.value = item.id
@@ -240,6 +248,7 @@ onBeforeUnmount(() => {
   props.model.clearViews()
   document.removeEventListener('pointerdown', closeMenuOnOutsidePointer)
   clearTimeout(searchTimer)
+  clearTimeout(successTimer)
   searchEpoch++
 })
 
@@ -410,7 +419,7 @@ function toggleArchive() {
   void run(async () => {
     await props.model.changeArchived(requestedTree, id, hide)
     if (hide && !showArchived.value && requestedTree === treeId.value && id === selected.value) selectNode('')
-    notice.value = hide ? '已归档' : '已取消归档'
+    showSuccess(hide ? '已归档' : '已取消归档')
   })
 }
 
@@ -529,10 +538,11 @@ function confirmRemoval() {
           </div>
         </details>
       </div>
-      <div v-if="visibleError || notice || (!decisionView && (tree?.hiddenEdgeCount || deadlocked)) || state.workspace.readOnlyReason || matrixError" class="tt-notices">
+      <div v-if="visibleError || notice || success || (!decisionView && (tree?.hiddenEdgeCount || deadlocked)) || state.workspace.readOnlyReason || matrixError" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
+        <p v-if="success" class="tt-confirmation" role="status"><span aria-hidden="true">✓</span>{{ success }}</p>
         <p v-if="state.workspace.readOnlyReason" class="tt-alert" role="status">{{ state.workspace.readOnlyReason }}</p>
         <p v-if="!decisionView && tree?.hiddenEdgeCount" class="tt-alert" role="status">
           {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。

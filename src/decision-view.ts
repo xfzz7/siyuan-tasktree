@@ -5,6 +5,7 @@ import { calculateDecisions, urgencyCoordinate } from './decision'
 import { groupDecisionPoints } from './decision-layout'
 import type { PointGroup } from './decision-layout'
 import { archivedInEveryMembership } from './archive'
+import { matrixFrame } from './matrix-frame'
 
 export interface DecisionView {
   groups: PointGroup[]
@@ -13,7 +14,6 @@ export interface DecisionView {
   archived: ReadonlySet<string>
   lifted: ReadonlySet<string>
 }
-export const matrixFrame = { width: 1360, height: 850, left: 230, top: 80, plotWidth: 1100, plotHeight: 620 }
 
 export function useDecisionLayout(
   current: () => TaskTree | undefined, trees: () => TaskTree[], docs: () => Record<string, TaskDocument>, selected: () => string,
