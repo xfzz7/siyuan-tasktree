@@ -20,7 +20,9 @@ export async function request<T>(path: string, data: object): Promise<T> {
 
 export async function readDirectory(path: string) {
   try {
-    return await request<{ name: string; isDir: boolean }[] | null>('file/readDir', { path }) ?? []
+    const entries = await request<{ name: string; isDir: boolean }[] | null>('file/readDir', { path })
+    if (!Array.isArray(entries)) throw new Error('思源文件目录结果不完整。')
+    return entries
   } catch (error) {
     if (error instanceof Error && error.message === '思源接口 file/readDir：path does not exist') return []
     throw error
@@ -124,7 +126,6 @@ export async function readTreeDocuments(rootIds: string[], legacy = false) {
 }
 
 export function jsonFile(path: string) {
-  const filename = path.split('/').pop()!
   return {
     async load(): Promise<unknown> {
       const response = await fetch('/api/file/getFile', {
@@ -142,22 +143,6 @@ export function jsonFile(path: string) {
       const content = await response.json()
       if (content == null) throw new Error('任务树文件为空。')
       return content
-    },
-    async save(data: unknown) {
-      const body = new FormData()
-      body.set('path', path)
-      body.set('isDir', 'false')
-      body.set('file', new Blob([JSON.stringify(data, null, 2)], {
-        type: 'application/json',
-      }), filename)
-      const response = await fetch('/api/file/putFile', {
-        method: 'POST',
-        body,
-        signal: AbortSignal.timeout(15000),
-      })
-      if (!response.ok) throw new Error(`任务树保存失败（HTTP ${response.status}）。`)
-      const result = await response.json()
-      if (result.code !== 0) throw new Error(result.msg || '任务树保存失败。')
     },
   }
 }

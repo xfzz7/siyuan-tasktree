@@ -24,6 +24,9 @@ interface Schema {
   version: 1
   docID: string
   ready: boolean
+  nativeStorage?: 1 | 2
+  legacyTreesMigrated?: true
+  edgeDocuments?: { source: string; target: string }
   recovering?: boolean
   excluded?: Record<string, string[]>
   tasks: DatabaseRef & { document: string; status: string; explicit: string; effective: string }
@@ -55,6 +58,9 @@ export function parseSchema(docID: string, raw: string) {
   }
   if (schema.version !== 1 || schema.docID !== docID || typeof schema.ready !== 'boolean' ||
     (schema.recovering !== undefined && typeof schema.recovering !== 'boolean') ||
+    (schema.nativeStorage !== undefined && schema.nativeStorage !== 1 && schema.nativeStorage !== 2) ||
+    (schema.legacyTreesMigrated !== undefined && schema.legacyTreesMigrated !== true) ||
+    (schema.edgeDocuments !== undefined && (!schema.edgeDocuments || typeof schema.edgeDocuments !== 'object' || !idPattern.test(schema.edgeDocuments.source) || !idPattern.test(schema.edgeDocuments.target) || schema.edgeDocuments.source === schema.edgeDocuments.target)) ||
     fields.some(key => !schema[key] || Object.keys(shape[key]).some(field =>
       !idPattern.test((schema[key] as unknown as Record<string, string>)[field])))) {
     throw new Error('TaskTree 数据库配置无效。')
@@ -66,56 +72,6 @@ export async function readSchema(docID: string) {
   const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: docID })
   if (!attrs?.[schemaAttr]) throw new Error('TaskTree 数据库配置缺失。请检查数据库文档是否已打开或恢复。')
   return parseSchema(docID, attrs[schemaAttr])
-}
-
-// SiYuan keeps deleted documents in history. Restore the original document so
-// existing database IDs, custom views, and edits made outside TaskTree survive.
-export async function restoreSchemaFromHistory(docID?: string, backup?: { schema: Schema; databases: Record<'trees' | 'tasks' | 'edges', unknown> }) {
-  type Item = { id: string; title: string; path: string }
-  const query = docID || dashboardTitle
-  const args = { query, op: 'delete', type: 3 }
-  const history = await request<{ histories: string[] }>('history/searchHistory', { ...args, page: 1 })
-  const candidates = new Map<string, { item: Item; schema: Schema }>()
-  for (const created of history.histories ?? []) {
-    const { items } = await request<{ items: Item[] }>('history/getHistoryItems', { ...args, created })
-    for (const item of items ?? []) {
-      if ((docID && item.id !== docID) || (!docID && item.title !== dashboardTitle) || candidates.has(item.id)) continue
-      const raw = await jsonFile(item.path).load() as { ID?: string; Properties?: Record<string, string> } | null
-      const encoded = raw?.Properties?.[schemaAttr]
-      if (raw?.ID !== item.id || !encoded) continue
-      const decoded = encoded.replace(/&#(\d+);|&quot;|&amp;|&lt;|&gt;/g, (entity, number: string | undefined) =>
-        number ? String.fromCodePoint(Number(number)) : ({ '&quot;': '"', '&amp;': '&', '&lt;': '<', '&gt;': '>' }[entity] ?? entity))
-      try { candidates.set(item.id, { item, schema: parseSchema(item.id, decoded) }) } catch { continue }
-    }
-  }
-  if (candidates.size > 1) throw new Error('找到多篇已删除的 TaskTree 数据库文档，请在思源历史中恢复所需的一篇。')
-  const candidate = [...candidates.values()][0]
-  if (!candidate) return undefined
-  const { item, schema } = candidate
-  const historyRoot = item.path.split('/').slice(0, 3).join('/')
-  for (const role of ['trees', 'tasks', 'edges'] as const) {
-    const id = schema[role].avID
-    const live = jsonFile(`/data/storage/av/${id}.json`)
-    if (await live.load()) continue
-    const historyPath = `${historyRoot}/storage/av/${id}.json`
-    const historic = await jsonFile(historyPath).load() as { id?: string } | null
-    if (historic?.id === id) {
-      await request('history/rollbackAttributeViewHistory', { historyPath })
-    } else if (backup?.schema[role].avID === id) {
-      await live.save(backup.databases[role])
-    } else {
-      // Do not restore a document pointing at missing AVs; another recovery
-      // path may still be able to reconstruct a coherent workspace.
-      return undefined
-    }
-  }
-  await request('history/rollbackDocHistory', { historyPath: item.path })
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: item.id })
-    if (attrs?.[schemaAttr]) return parseSchema(item.id, attrs[schemaAttr])
-    await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
-  }
-  throw new Error('思源尚未完成数据库文档恢复，请稍后刷新。')
 }
 
 // Older installations did not save a full backup. Identify orphaned AV files
@@ -171,19 +127,25 @@ export async function findOrphanedSchema(rememberedRows: string[]) {
 }
 
 export async function findSchema() {
+  await request('sqlite/flushTransaction', {})
   for (let attempt = 0; attempt < 6; attempt++) {
     const records = await request<{ block_id: string }[] | null>('query/sql', {
       stmt: `SELECT DISTINCT block_id FROM attributes WHERE name = ${quote(schemaAttr)} LIMIT 2`,
     })
-    if ((records?.length ?? 0) > 1) throw new Error('找到多个 TaskTree 数据库文档，请保留实际使用的配置。')
-    if (!records?.[0]) return undefined
+    if (!Array.isArray(records)) throw new Error('TaskTree 工作空间查询结果不完整，请稍后重试。')
+    if (records.length > 1) throw new Error('找到多个 TaskTree 数据库文档，请保留实际使用的配置。')
+    if (!records[0]) {
+      if (attempt === 5) return undefined
+      await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
+      continue
+    }
     const id = records[0].block_id
     const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id })
     if (attrs?.[schemaAttr]) return parseSchema(id, attrs[schemaAttr])
     // Deletion and history rollback can briefly leave an old SQL index entry.
     await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
   }
-  return undefined
+  throw new Error('TaskTree 数据库文档暂时无法读取，请等待同步完成后重试。')
 }
 
 export async function createSchema() {

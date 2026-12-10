@@ -194,7 +194,7 @@ defineExpose({ fit })
   <VueFlow v-model:nodes="nodes" :edges="edges"
     :style="{ '--tt-node-width': taskNodeSize.width + 'px', '--tt-node-height': taskNodeSize.height + 'px' }"
     :default-viewport="mobile ? { x: 0, y: 0, zoom: 1 } : tree.viewport ?? { x: 72, y: 64, zoom: 1 }"
-    :fit-view-on-init="mobile || (!tree.viewport && tree.nodes.some(node => node.automatic))"
+    :fit-view-on-init="true"
     :min-zoom="0.15" :max-zoom="2" :delete-key-code="null" :multi-selection-key-code="null"
     :zoom-on-double-click="false" :edges-updatable="false"
     @init="store => flow = store"

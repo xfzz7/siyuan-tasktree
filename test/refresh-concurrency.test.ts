@@ -1,5 +1,5 @@
 import { test, after } from 'node:test'
-import { strictEqual } from 'node:assert'
+import { deepStrictEqual, strictEqual } from 'node:assert'
 import { build } from 'esbuild'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -29,4 +29,68 @@ test('a deletion event arriving during refresh schedules another serialized load
   await Promise.all([first, second])
   strictEqual(loads, 2)
   strictEqual(syncs, 2)
+})
+
+test('canvas actions change only in-memory view state', async () => {
+  let writes = 0
+  const storage = {
+    async load() { throw new Error('view actions must not load the database') },
+    async sync() { writes++ }, async setStatus() { writes++ }, dashboardID() { return '' },
+  }
+  const workspace = createWorkspace(storage)
+  workspace.state.workspace.trees.push({ id: 'tree', name: 'Tree', nodes: [
+    { docId: 'root', title: 'Root', x: 0, y: 0 }, { docId: 'child', title: 'Child', x: 1, y: 1 },
+  ], edges: [], composition: [{ source: 'child', target: 'root' }] })
+  await workspace.moveNode('tree', 'child', { x: 20, y: 30 })
+  await workspace.setAllCollapsed('tree', true)
+  workspace.setViewport('tree', { x: 5, y: 6, zoom: 1 })
+  const tree = workspace.state.workspace.trees[0]
+  deepStrictEqual(tree.collapsed, ['root'])
+  deepStrictEqual(tree.nodes[1], { docId: 'child', title: 'Child', x: 20, y: 30 })
+  deepStrictEqual(tree.viewport, { x: 5, y: 6, zoom: 1 })
+  await workspace.setAllCollapsed('tree', false)
+  deepStrictEqual(tree.collapsed, [])
+  strictEqual(writes, 0)
+})
+
+test('default collapse follows composition and opens the root and first level', async () => {
+  const storage = {
+    async load() { throw new Error('view actions must not load the database') },
+    async sync() { throw new Error('view actions must not write') }, async setStatus() {}, dashboardID() { return '' },
+  }
+  const model = createWorkspace(storage)
+  model.state.workspace.trees.push({ id: 'tree', name: 'Tree', nodes: ['root', 'child', 'grandchild'].map(docId => ({ docId, title: docId, x: 0, y: 0 })),
+    edges: [], composition: [{ source: 'child', target: 'root' }, { source: 'grandchild', target: 'child' }] })
+  strictEqual(await model.initializeView('tree'), true)
+  deepStrictEqual(model.state.workspace.trees[0].collapsed, ['child'])
+  strictEqual(await model.initializeView('tree'), false)
+  await model.setAllCollapsed('tree', true)
+  deepStrictEqual(new Set(model.state.workspace.trees[0].collapsed), new Set(['root', 'child']))
+})
+
+test('business refresh preserves the current canvas position and viewport', async () => {
+  const docId = '20261209000000-abcdefg'
+  const storage = {
+    async load() { return { version: 1, trees: [{ id: 'tree', name: 'Tree', nodes: [{ docId, title: 'Task', x: 0, y: 0 }], edges: [] }] } },
+    async sync() {}, async setStatus() {}, dashboardID() { return '' },
+  }
+  const fetch0 = globalThis.fetch
+  globalThis.fetch = (async (_url: string, options?: RequestInit) => {
+    const { stmt } = JSON.parse(String(options?.body)) as { stmt: string }
+    const data = stmt.includes('b.id IN') ? [{ id: docId, content: 'Task', hpath: '/Task', box: 'book', path: `/${docId}.sy`, task_status: null }] : []
+    return new Response(JSON.stringify({ code: 0, data }), { headers: { 'Content-Type': 'application/json' } })
+  }) as typeof fetch
+  try {
+    const model = createWorkspace(storage)
+    await model.refresh()
+    await model.moveNode('tree', docId, { x: 120, y: 240 })
+    await model.setCollapsed('tree', docId, true)
+    model.setViewport('tree', { x: 2, y: 3, zoom: 0.8 })
+    await model.refresh()
+    const tree = model.state.workspace.trees[0]
+    strictEqual(tree.nodes[0].x, 120)
+    strictEqual(tree.nodes[0].y, 240)
+    deepStrictEqual(tree.collapsed, [docId])
+    deepStrictEqual(tree.viewport, { x: 2, y: 3, zoom: 0.8 })
+  } finally { globalThis.fetch = fetch0 }
 })

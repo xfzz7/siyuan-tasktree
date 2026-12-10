@@ -125,6 +125,16 @@ watch(() => state.workspace.trees, trees => {
   if (selectedEdge.value && !edge.value) selectEdge('')
 }, { immediate: true })
 
+watch(() => [treeId.value, tree.value?.nodes.length ?? 0] as const, async ([id, count]) => {
+  if (!id || !count) return
+  try {
+    if (await props.model.initializeView(id)) {
+      await nextTick()
+      if (treeId.value === id) await canvas.value?.fit()
+    }
+  } catch (error) { notice.value = message(error) }
+}, { flush: 'post', immediate: true })
+
 watch(() => props.selection.revision, async revision => {
   if (revision <= lastSelection) return
   lastSelection = revision
@@ -162,6 +172,7 @@ function closeMenuOnOutsidePointer(event: PointerEvent) {
 }
 onMounted(() => document.addEventListener('pointerdown', closeMenuOnOutsidePointer))
 onBeforeUnmount(() => {
+  props.model.clearViews()
   document.removeEventListener('pointerdown', closeMenuOnOutsidePointer)
   clearTimeout(searchTimer)
   searchEpoch++
@@ -294,7 +305,7 @@ function saveViewport(position: Viewport) {
   if (props.mobile || !tree.value?.nodes.length) return
   const old = tree.value.viewport
   if (old && old.x === position.x && old.y === position.y && old.zoom === position.zoom) return
-  void editTree(item => { item.viewport = position }).catch(error => { notice.value = message(error) })
+  props.model.setViewport(treeId.value, position)
 }
 function layout() {
   const requestedTree = treeId.value
@@ -395,12 +406,15 @@ function confirmRemoval() {
         <p v-else-if="!state.error">正在读取任务树…</p>
         <button v-if="state.ready" class="tt-btn tt-primary" @click="openDialog('tree')">新建任务树</button>
         <button v-else-if="state.error" class="tt-btn" @click="model.refresh()">重新加载</button>
+        <button v-if="state.error.includes('未找到 TaskTree 工作空间')" class="tt-btn tt-primary" @click="model.initializeNewWorkspace()">确认已完成同步，初始化新工作空间</button>
       </div>
       <template v-else>
         <div class="tt-body">
           <div class="tt-graph">
             <div class="tt-canvas-actions">
-              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="layout">自动布局</button>
+              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, true)">全部折叠</button>
+              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, false)">全部展开</button>
+              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="layout">重新布局</button>
             </div>
             <div v-if="member" class="tt-focus-chip">
               <span>焦点</span>
