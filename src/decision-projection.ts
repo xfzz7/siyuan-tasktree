@@ -1,0 +1,49 @@
+import { aggregateTasks } from './graph.ts'
+import type { Dependency, TaskDocument, TaskTree } from './graph.ts'
+import { executionByTree } from './execution.ts'
+import { calculateDecisions, effectiveDeadline } from './decision.ts'
+import type { DecisionTask } from './decision.ts'
+
+export interface MatrixEdge extends Dependency { treeIds: string[] }
+/** Build once from the complete scope; never filter on executability before scoring. */
+export function projectDecisions(trees: TaskTree[], allTrees: TaskTree[], documents: Record<string, TaskDocument>) {
+  const aggregates = aggregateTasks(documents)
+  const execution = executionByTree(allTrees, documents)
+  const ids = new Set(trees.flatMap(tree => tree.nodes.map(node => node.docId)))
+  const tasks: DecisionTask[] = [...ids].sort().flatMap(id => {
+    const doc = documents[id]
+    return doc && !doc.missing ? [{ id, importance: doc.attributes?.importance, deadline: effectiveDeadline(doc.attributes?.due), finished: aggregates[id]?.status === 'done' }] : []
+  })
+  const valid = new Set(tasks.map(task => task.id))
+  const relations = new Map<string, MatrixEdge>()
+  const effective = new Map<string, MatrixEdge>()
+  const put = (map: Map<string, MatrixEdge>, edge: Dependency, treeId: string) => {
+    if (!valid.has(edge.source) || !valid.has(edge.target)) return
+    // Soft and hard edges in different trees remain distinct for display; a hard edge scores once.
+    const key = JSON.stringify([edge.source, edge.target, edge.kind])
+    const current = map.get(key)
+    if (current) { if (!current.treeIds.includes(treeId)) current.treeIds.push(treeId) }
+    else map.set(key, { ...edge, treeIds: [treeId] })
+  }
+  for (const tree of trees) {
+    const children = new Map<string, string[]>()
+    for (const edge of tree.composition ?? []) children.set(edge.target, [...(children.get(edge.target) ?? []), edge.source])
+    for (const edge of tree.edges) {
+      put(relations, edge, tree.id)
+      if (edge.kind !== 'hard') continue
+      const descendants = (root: string) => {
+        const found = [root], seen = new Set(found)
+        for (let i = 0; i < found.length; i++) for (const child of children.get(found[i]) ?? []) if (!seen.has(child)) { seen.add(child); found.push(child) }
+        return found
+      }
+      // An aggregate prerequisite is satisfied by its leaves, and an incoming
+      // aggregate constraint is inherited by its descendants. Composition alone
+      // contributes no edge: it only expands an explicit hard constraint.
+      for (const source of descendants(edge.source)) for (const target of descendants(edge.target)) {
+        put(effective, { source, target, kind: 'hard' }, tree.id)
+      }
+    }
+  }
+  const decisions = calculateDecisions(tasks, [...effective.values()])
+  return { tasks, decisions, execution, relations: [...relations.values()], effective: [...effective.values()] }
+}

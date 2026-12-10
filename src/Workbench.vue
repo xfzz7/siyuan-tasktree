@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
+import DecisionCanvas from './DecisionCanvas.vue'
 import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock } from './graph'
 import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport } from './graph'
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
@@ -17,6 +18,10 @@ const props = defineProps<{
 }>()
 const state = props.model.state
 const treeId = ref('')
+const decisionView = ref(false)
+const decisionGlobal = ref(false)
+const decisionSession = ref(0)
+function showDecision(global: boolean) { decisionGlobal.value = global; decisionView.value = true; decisionSession.value++ }
 const selected = ref('')
 const selectedEdge = ref('')
 const treeMenu = ref<HTMLDetailsElement>()
@@ -398,6 +403,7 @@ function confirmRemoval() {
           </div>
         </div>
       </details>
+      <div class="tt-view-switch"><button class="tt-btn" :aria-pressed="!decisionView" @click="decisionView = false">任务树画布</button><button class="tt-btn" :aria-pressed="decisionView && !decisionGlobal" @click="showDecision(false)">四象限决策</button><button class="tt-btn" :aria-pressed="decisionView && decisionGlobal" @click="showDecision(true)">全部任务四象限</button></div>
       <div v-if="visibleError || notice || tree?.hiddenEdgeCount || deadlocked || state.workspace.readOnlyReason" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
@@ -410,7 +416,7 @@ function confirmRemoval() {
           现有硬依赖与任务组成关系形成执行死锁。依赖数据已保留，请检查并调整依赖或文档层级。
         </p>
       </div>
-      <div v-if="!tree" class="tt-empty">
+      <div v-if="!tree && !decisionView" class="tt-empty">
         <span aria-hidden="true" class="tt-empty-icon">◇</span>
         <h1>{{ state.ready ? '创建第一张任务树' : '任务树' }}</h1>
         <p v-if="state.ready">选择思源文档作为节点，在画布上连接前置任务。</p>
@@ -420,7 +426,8 @@ function confirmRemoval() {
         <button v-if="state.error.includes('未找到 TaskTree 工作空间')" class="tt-btn tt-primary" @click="model.initializeNewWorkspace()">确认已完成同步，初始化新工作空间</button>
       </div>
       <template v-else>
-        <div class="tt-body">
+        <DecisionCanvas v-if="decisionView" :key="decisionSession" :start-all="decisionGlobal" :trees="state.workspace.trees" :current-tree="tree" :documents="state.documents" :model="model" :open-document="open" />
+        <div v-if="tree" v-show="!decisionView" class="tt-body">
           <div class="tt-graph">
             <div class="tt-canvas-actions">
               <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, true)">全部折叠</button>
