@@ -31,6 +31,9 @@ export interface TaskTree {
   name: string
   nodes: Member[]
   edges: Dependency[]
+  // Runtime-only conservative constraints from incomplete native hard edges.
+  // A missing target means the affected member is unknown within this tree.
+  unresolvedHard?: { id: string; target?: string }[]
   composition?: { source: string; target: string }[]
   collapsed?: string[]
   viewport?: Viewport
@@ -96,19 +99,24 @@ export function aggregateTasks(documents: Record<string, TaskDocument>): Record<
 }
 
 export function dependenciesFor(tree: TaskTree, target: string, documents: Record<string, TaskDocument>, summaries?: Record<string, TaskAggregate>) {
+  if (!tree.edges.length && !tree.unresolvedHard?.length) return { hard: [], soft: [] }
   const targets = new Set([target])
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const edge of tree.composition ?? []) if (targets.has(edge.source) && !targets.has(edge.target)) {
-      targets.add(edge.target)
-      changed = true
+  const parents = new Map<string, string[]>()
+  for (const edge of tree.composition ?? []) parents.set(edge.source, [...(parents.get(edge.source) ?? []), edge.target])
+  const pendingTargets = [target]
+  while (pendingTargets.length) {
+    for (const parent of parents.get(pendingTargets.pop()!) ?? []) if (!targets.has(parent)) {
+      targets.add(parent)
+      pendingTargets.push(parent)
     }
   }
   const aggregate = summaries ?? aggregateTasks(documents)
   const pending = tree.edges.filter(edge => targets.has(edge.target) && aggregate[edge.source]?.status !== 'done')
+  const members = new Set(tree.nodes.map(node => node.docId))
+  const unresolved: Dependency[] = (tree.unresolvedHard ?? []).filter(edge => !edge.target || !members.has(edge.target) || targets.has(edge.target))
+    .map(edge => ({ source: `未确认依赖 ${edge.id}`, target: edge.target ?? target, kind: 'hard' }))
   return {
-    hard: pending.filter(edge => edge.kind === 'hard'),
+    hard: [...pending.filter(edge => edge.kind === 'hard'), ...unresolved],
     soft: pending.filter(edge => edge.kind === 'soft'),
   }
 }

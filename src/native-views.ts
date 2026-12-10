@@ -80,7 +80,7 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
         if (!active) throw new Error('无法确认任务清单当前视图。')
         // Creation, initial presentation, and restoring the carrier are
         // submitted together because SiYuan selects a newly added view.
-        const hidden = [schema.tasks.document, schema.tasks.explicit, fields.execution, fields.blockers, fields.urgency, fields.composite, fields.board!]
+        const hidden = [schema.tasks.document, schema.tasks.explicit, fields.execution, fields.urgency, fields.composite]
         const visible = kind === 'list' ? [schema.tasks.effective, fields.importance, fields.due, fields.duration] : kind === 'calendar' ? [fields.due] : []
         const presentation = [
           ...(kind === 'board' ? hidden.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: true })) : []),
@@ -108,8 +108,8 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
       if (kind === 'board') {
         // New kanban views choose the first select by default. Respect any
         // other field a user chose while initialization was interrupted.
-        if (!info.group?.field || info.group.field === schema.tasks.status) {
-          info = await client!.call({ action: 'view_group_set', ...args, revision: info.revision, group: { field: fields.board } })
+        if ((created || !info.group?.field) && info.group?.field !== schema.tasks.status) {
+          info = await client!.call({ action: 'view_group_set', ...args, revision: info.revision, group: { field: schema.tasks.status } })
         }
       } else if (kind === 'list') {
         const leaves = (filters: any[]): any[] => filters.flatMap(filter => filter.filters?.length ? leaves(filter.filters) : filter.column ? [filter] : [])
@@ -137,7 +137,7 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
         await transaction(visible.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: false })))
       }
       if (kind === 'board') {
-        const hidden = [schema.tasks.document, schema.tasks.explicit, fields.execution, fields.blockers, fields.urgency, fields.composite, fields.board!]
+        const hidden = [schema.tasks.document, schema.tasks.explicit, fields.execution, fields.urgency, fields.composite]
         if (!created && hidden.every(id => view.kanban?.fields?.some(field => field.id === id && !field.hidden))) {
           await transaction(hidden.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: true })))
         }

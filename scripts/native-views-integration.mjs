@@ -41,7 +41,7 @@ try {
     const view = av.views.find(view => view.id === schema.defaultViews[key].id)
     assert.equal(view?.name, name); assert.equal(view?.type, type); assert.equal(schema.defaultViews[key].done, true)
   }
-  assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).group.field, schema.taskFields.board)
+  assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).group.field, schema.tasks.status)
   assert.equal(av.views.find(view => view.id === schema.defaultViews.calendar.id).calendar.settings.dateKeyID, schema.taskFields.scheduled)
   const list = av.views.find(view => view.id === schema.defaultViews.list.id)
   assert.equal(list.sorts.length, 3); assert.equal(list.filters[0].filters.length, 2)

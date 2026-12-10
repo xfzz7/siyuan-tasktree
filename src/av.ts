@@ -68,11 +68,14 @@ export function nodeID() {
   return stamp + '-' + suffix
 }
 
-export function transaction(operations: Operation[]) {
-  if (!operations.length) return Promise.resolve()
-  return request('transactions', {
+export async function transaction(operations: Operation[]) {
+  if (!operations.length) return
+  await request('transactions', {
     app: session, session, reqId: Date.now(), transactions: [{ doOperations: operations }],
   })
+  // The transactions endpoint queues writes. Flush before any subsequent
+  // readback; HTTP success alone does not establish operation success.
+  await request('sqlite/flushTransaction', {})
 }
 
 export async function readDatabase(ref: DatabaseRef) {

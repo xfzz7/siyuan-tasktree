@@ -26,19 +26,6 @@ const edgeKey = ({ tree, source, target, origin }: StoredEdge) => JSON.stringify
 const sameSet = (left: string[], right: string[]) =>
   left.length === right.length && right.every(id => left.includes(id))
 
-export function isConfirmedDeletedEdge(oldTree: string[], newTree: string[], oldEndpoints: string[][], newEndpoints: string[][], deletedRows: Set<string>) {
-  return sameSet(newTree, oldTree) && oldEndpoints.some((endpoint, index) =>
-    endpoint.some(id => deletedRows.has(id)) && !newEndpoints[index].length) &&
-    oldEndpoints.every((endpoint, index) => sameSet(newEndpoints[index], endpoint) ||
-      (!newEndpoints[index].length && endpoint.some(id => deletedRows.has(id))))
-}
-
-export function isConfirmedOfflineDeletedEdge(ends: { links: string[]; doc: string }[], tasksByRow: Map<string, string>, deleted: Set<string>) {
-  return ends.length === 2 && ends.every(end => validID.test(end.doc) && end.links.length <= 1 &&
-    (end.links.length ? tasksByRow.get(end.links[0]) === end.doc : deleted.has(end.doc))) &&
-    ends.some(end => !end.links.length && deleted.has(end.doc))
-}
-
 function hasConfiguredFields(spec: Schema[typeof databaseRoles[number]], database: Awaited<ReturnType<typeof readDatabase>>) {
   return Object.entries(spec).every(([key, id]) => key === 'avID' || key === 'blockID' ||
     database.keyValues.some(field => field?.key?.id === id))
@@ -53,7 +40,7 @@ async function snapshot(schema: Schema) {
   return databases
 }
 
-function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof snapshot>>, layouts: Layouts) {
+export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof snapshot>>, layouts: Layouts) {
   const treePrimary = primary(data.trees).key.id
   const taskPrimary = primary(data.tasks).key.id
   const edgePrimary = primary(data.edges).key.id
@@ -65,6 +52,7 @@ function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof snapshot>
   const docIDs = new Map<string, string>()
   const byTree = new Map<string, TaskTree>()
   const statuses = new Map<string, TaskStatus>()
+  const allTaskRows = rows(data.tasks)
 
   for (const row of rows(data.trees).values()) {
     const id = text(row, schema.trees.legacyID) || row.id
@@ -75,10 +63,12 @@ function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof snapshot>
     treeRows.set(id, row)
     byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])] })
   }
-  for (const row of rows(data.tasks).values()) {
+  for (const row of allTaskRows.values()) {
     const block = row.cells.get(taskPrimary)?.block
-    const docID = block?.id || text(row, schema.tasks.document)
-    if (!validID.test(docID) || (block?.refSubtype && block.refSubtype !== 'd')) continue
+    // The native binding is authoritative. A remembered document ID cannot
+    // recreate a binding which the user may have explicitly removed.
+    const docID = block?.id
+    if (!docID || !validID.test(docID) || (block?.refSubtype && block.refSubtype !== 'd')) continue
     if (tasks.has(docID)) throw new Error('TaskTree 数据库中存在重复的文档绑定。')
     tasks.set(docID, row)
     docIDs.set(row.id, docID)
@@ -102,8 +92,20 @@ function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof snapshot>
     const source = docIDs.get(sourceItem)
     const target = docIDs.get(targetItem)
     const tree = byTree.get(id ?? '')
-    if (!tree || !source || !target || source === target || otherTrees.length || otherSources.length || otherTargets.length) {
+    const mismatch = !!schema.edgeDocuments && (
+      (!!text(row, schema.edgeDocuments.source) && text(row, schema.edgeDocuments.source) !== source) ||
+      (!!text(row, schema.edgeDocuments.target) && text(row, schema.edgeDocuments.target) !== target))
+    const kindName = option(row, schema.edges.kind)
+    const unknownKind = kindName !== kindOptions.soft.name && kindName !== kindOptions.hard.name
+    if (!tree || !source || !target || source === target || otherTrees.length || otherSources.length || otherTargets.length || mismatch || unknownKind) {
       orphanEdges.push(row)
+      // Never infer an endpoint from the auxiliary document ID. An unknown
+      // target conservatively affects every member of the known tree; when
+      // the tree itself is unclear, it affects all trees.
+      if (option(row, schema.edges.kind) !== kindOptions.soft.name) {
+        const affected = tree && !otherTrees.length ? [tree] : [...byTree.values()]
+        for (const item of affected) (item.unresolvedHard ??= []).push({ id: row.id, ...(target && !otherTargets.length ? { target } : {}) })
+      }
       continue
     }
     const origin = readOption<Origin>(sourceOptions, option(row, schema.edges.origin), 'manual')
@@ -116,8 +118,22 @@ function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof snapshot>
   }
   return {
     workspace: { version: 1, trees: [...byTree.values()] } satisfies Workspace,
-    treeRows, tasks, edges, orphanEdges, statuses, treePrimary, taskPrimary, edgePrimary,
+    treeRows, tasks, allTaskRows, edges, orphanEdges, statuses, treePrimary, taskPrimary, edgePrimary,
   }
+}
+
+// Compare the source cells used by a planned write. Derived cells may change
+// independently and are deliberately excluded from this conflict check.
+function businessFingerprint(schema: Schema, current: ReturnType<typeof readWorkspace>) {
+  const cells = (row: Row, keys: (string | undefined)[]) => keys.map(key => key ? row.cells.get(key) ?? null : null)
+  const ordered = (entries: [string, unknown][]) => entries.sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify({
+    trees: ordered([...current.treeRows].map(([id, row]) => [id, cells(row, [current.treePrimary, schema.trees.legacyID])])),
+    tasks: ordered([...current.allTaskRows].map(([id, row]) => [id, cells(row, [current.taskPrimary, schema.tasks.status, schema.tasks.explicit, schema.tasks.effective, schema.tasks.document,
+      schema.taskFields?.importance, schema.taskFields?.scheduled, schema.taskFields?.due, schema.taskFields?.duration])])),
+    edges: ordered([...current.edges.values(), ...current.orphanEdges].map(row => [row.id,
+      cells(row, [schema.edges.tree, schema.edges.source, schema.edges.target, schema.edges.kind, schema.edges.origin, schema.edgeDocuments?.source, schema.edgeDocuments?.target])])),
+  })
 }
 
 function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, workspace: Workspace, docs: Documents,
@@ -213,8 +229,6 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       if (!doc) continue
       row = insert(schema.tasks, nodeID(), doc, doc ? undefined : title)
       taskRows.set(id, row)
-    } else if (!row.cells.get(current.taskPrimary)?.block?.id && doc) {
-      set(schema.tasks, row, current.taskPrimary, { type: 'block', isDetached: false, block: { id } })
     }
     if (!text(row, schema.tasks.document)) set(schema.tasks, row, schema.tasks.document, textCell(id))
     if (!statuses.has(id) || (migrate && !option(row, schema.tasks.status))) {
@@ -304,10 +318,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     !targetEdges.has(key) && (writeSources || option(row, schema.edges.origin) === sourceOptions.generated.name))
     .map(([, row]) => row.id)
   for (const row of current.orphanEdges) {
-    if (option(row, schema.edges.origin) === sourceOptions.generated.name ||
-      [schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => removedTasks.has(id)))) {
-      staleEdges.push(row.id)
-    } else if (row.cells.get(schema.edges.effective)?.checkbox?.checked) {
+    if (row.cells.get(schema.edges.effective)?.checkbox?.checked) {
       set(schema.edges, row, schema.edges.effective, checkboxCell(false))
     }
   }
@@ -367,7 +378,7 @@ export function avWorkspace(plugin: string) {
     }
     const taskIDs = new Map([...rows(data.tasks).values()].map(row => {
       const block = row.cells.get(primary(data.tasks).key.id)?.block
-      return [row.id, block?.id || text(row, schema.tasks.document)]
+      return [row.id, block?.id]
     }))
     const operations: Operation[] = []
     const expected: { row: string; key: string; doc: string }[] = []
@@ -378,8 +389,10 @@ export function avWorkspace(plugin: string) {
       for (const [relationKey, textKey] of [[schema.edges.source, fields.source], [schema.edges.target, fields.target]]) {
         const ids = relation(row, relationKey)
         const doc = ids.length === 1 ? taskIDs.get(ids[0]) : undefined
-        if (!doc || !validID.test(doc)) throw new Error('依赖端点文档尚未同步完整；请稍后重试。')
-        if (doc && validID.test(doc) && text(row, textKey) !== doc) {
+        if (!doc || !validID.test(doc)) continue
+        // A nonempty, different ID is a conflict, not authority to rewrite
+        // either side of a user-edited relation.
+        if (doc && validID.test(doc) && !text(row, textKey)) {
           operations.push(updateCell(schema.edges, row, textKey, textCell(doc)))
           expected.push({ row: row.id, key: textKey, doc })
         }
@@ -567,30 +580,28 @@ export function avWorkspace(plugin: string) {
     if (!deleted.size) return deleted
     const rowIDs = new Set([...current.tasks].filter(([id]) => deleted.has(id)).map(([, row]) => row.id))
     for (const [id, row] of previous?.tasks ?? []) if (deleted.has(id)) rowIDs.add(row.id)
-    const edgeIDs = [...current.edges.values(), ...current.orphanEdges]
-      .filter(row => [schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => rowIDs.has(id))))
-      .map(row => row.id)
-    if (schema.edgeDocuments) {
-      const tasksByRow = new Map([...current.tasks].map(([id, row]) => [row.id, id]))
-      const treeRows = new Set([...current.treeRows.values()].map(row => row.id))
-      for (const row of current.orphanEdges) {
-        const trees = relation(row, schema.edges.tree)
-        if (trees.length !== 1 || !treeRows.has(trees[0])) continue
-        const ends = [[schema.edges.source, schema.edgeDocuments.source], [schema.edges.target, schema.edgeDocuments.target]]
-          .map(([relationKey, textKey]) => ({ links: relation(row, relationKey), doc: text(row, textKey) }))
-        if (isConfirmedOfflineDeletedEdge(ends, tasksByRow, deleted)) edgeIDs.push(row.id)
+    // Only fully resolved relations can establish identity. Empty relation
+    // cells have indistinguishable causes and are never deleted from ID clues.
+    const edgeRows = [...current.edges.values()].filter(row =>
+      [schema.edges.source, schema.edges.target].some(key => relation(row, key).some(id => rowIDs.has(id))))
+    const edgeIDs = edgeRows.map(row => row.id)
+    // Re-read the native database and recheck deleted documents immediately
+    // before cleanup; abandon the entire cleanup if a user edited a candidate.
+    const fresh = readWorkspace(schema, await snapshot(schema), {})
+    const freshEdges = new Map([...fresh.edges.values(), ...fresh.orphanEdges].map(row => [row.id, row]))
+    for (const row of edgeRows) {
+      const latest = freshEdges.get(row.id)
+      if (!latest || [schema.edges.tree, schema.edges.source, schema.edges.target].some(key => !sameSet(relation(row, key), relation(latest, key))) ||
+        option(row, schema.edges.kind) !== option(latest, schema.edges.kind) ||
+        (schema.edgeDocuments && [schema.edgeDocuments.source, schema.edgeDocuments.target].some(key => text(row, key) !== text(latest, key)))) {
+        throw new Error('依赖在清理期间发生变化；已保留数据，请刷新重试。')
       }
     }
-    if (previous) {
-      const previousRows = new Map([...previous.edges.values(), ...previous.orphanEdges].map(row => [row.id, row]))
-      for (const row of current.orphanEdges) {
-        const old = previousRows.get(row.id)
-        if (!old) continue
-        const endpoints = [schema.edges.source, schema.edges.target]
-        if (isConfirmedDeletedEdge(relation(old, schema.edges.tree), relation(row, schema.edges.tree),
-          endpoints.map(key => relation(old, key)), endpoints.map(key => relation(row, key)), rowIDs)) edgeIDs.push(row.id)
-      }
+    for (const [id, row] of current.tasks) if (rowIDs.has(row.id) && fresh.tasks.get(id)?.id !== row.id) {
+      throw new Error('任务在清理期间发生变化；已保留数据，请刷新重试。')
     }
+    const checked = await documentValidity([...deleted])
+    if ([...deleted].some(id => checked.get(id) !== 'deleted')) throw new Error('无法再次确认文档删除；已保留数据，请刷新重试。')
     const operations: Operation[] = []
     if (edgeIDs.length) operations.push(removeRows(schema.edges, [...new Set(edgeIDs)]))
     const existingTaskRows = [...current.tasks.values()].filter(row => rowIDs.has(row.id)).map(row => row.id)
@@ -637,6 +648,10 @@ export function avWorkspace(plugin: string) {
       if ([...beforeWrite.values()].some(state => state !== 'exists')) {
         throw new Error('任务文档在同步期间发生变化，请刷新后重试。')
       }
+      const latest = readWorkspace(schema, await snapshot(schema), {})
+      if (businessFingerprint(schema, latest) !== businessFingerprint(schema, current)) {
+        throw new Error('原生任务或依赖在同步期间发生变化；已保留修改，请刷新后重试。')
+      }
       await transaction(operations)
       schema = nextSchema
       if (operations.length) current = readWorkspace(schema, await snapshot(schema), {})
@@ -650,10 +665,16 @@ export function avWorkspace(plugin: string) {
       }
     },
     async setStatus(id: string, status: TaskStatus) {
-      const task = current.tasks.get(id) ?? readWorkspace(schema, await snapshot(schema), {}).tasks.get(id)
+      const latest = readWorkspace(schema, await snapshot(schema), {})
+      if (businessFingerprint(schema, latest) !== businessFingerprint(schema, current)) {
+        throw new Error('原生任务或依赖在修改状态前发生变化，请刷新后重试。')
+      }
+      const task = latest.tasks.get(id)
       if (!task) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
       await transaction([updateCell(schema.tasks, task, schema.tasks.status, selectCell(statusOptions[status]))])
-      current.statuses.set(id, status)
+      const checked = readWorkspace(schema, await snapshot(schema), {})
+      if (checked.statuses.get(id) !== status) throw new Error('任务状态写入未能确认，请刷新后重试。')
+      current = checked
     },
     async setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
       const data = await snapshot(schema)
