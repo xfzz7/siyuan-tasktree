@@ -152,12 +152,21 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
 
 // Compare the source cells used by a planned write. Derived cells may change
 // independently and are deliberately excluded from this conflict check.
-function businessFingerprint(schema: Schema, current: ReturnType<typeof readWorkspace>) {
-  const cells = (row: Row, keys: (string | undefined)[]) => keys.map(key => key ? row.cells.get(key) ?? null : null)
+function businessFingerprint(schema: Schema, current: ReturnType<typeof readWorkspace>, changingStatusRow?: string) {
+  const cells = (row: Row, keys: (string | undefined)[]) => keys.map(key => {
+    const cell = key ? row.cells.get(key) : undefined
+    // SiYuan touches the primary cell timestamps when any field in its row
+    // changes. Preserve the document binding and title when checking our write.
+    if (row.id === changingStatusRow && key === current.taskPrimary && cell?.block) {
+      const { id, content, refSubtype } = cell.block
+      return [cell.id, id, content, refSubtype, cell.isDetached]
+    }
+    return cell ?? null
+  })
   const ordered = (entries: [string, unknown][]) => entries.sort(([a], [b]) => a.localeCompare(b))
   return JSON.stringify({
     trees: ordered([...current.treeRows].map(([id, row]) => [id, [row.id, ...cells(row, [current.treePrimary, schema.trees.legacyID])]])),
-    tasks: ordered([...current.allTaskRows].map(([id, row]) => [id, cells(row, [current.taskPrimary, schema.tasks.status, schema.tasks.explicit, schema.tasks.effective, schema.tasks.document,
+    tasks: ordered([...current.allTaskRows].map(([id, row]) => [id, cells(row, [current.taskPrimary, id === changingStatusRow ? undefined : schema.tasks.status, schema.tasks.explicit, schema.tasks.effective, schema.tasks.document,
       schema.taskFields?.importance, schema.taskFields?.scheduled, schema.taskFields?.due, schema.taskFields?.duration])])),
     edges: ordered([...current.edges.values(), ...current.orphanEdges].map(row => [row.id,
       cells(row, [schema.edges.tree, schema.edges.source, schema.edges.target, schema.edges.kind, schema.edges.origin, schema.edgeDocuments?.source, schema.edgeDocuments?.target])])),
@@ -169,6 +178,7 @@ export function planUpdates(schema: Schema, current: ReturnType<typeof readWorks
   const operations: Operation[] = []
   const treeRows = new Map(current.treeRows)
   const taskRows = new Map(current.tasks)
+  const initializeStatus = new Set<string>()
   const statuses = new Map(current.statuses)
 
   function insert(ref: DatabaseRef, id: string, document?: TaskDocument, title?: string): Row {
@@ -264,7 +274,7 @@ export function planUpdates(schema: Schema, current: ReturnType<typeof readWorks
     if (!text(row, schema.tasks.document)) set(schema.tasks, row, schema.tasks.document, textCell(id))
     if (!statuses.has(id) || (migrate && !option(row, schema.tasks.status))) {
       const status = migrate ? doc?.status ?? 'todo' : 'todo'
-      set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[status]))
+      initializeStatus.add(id)
       statuses.set(id, status)
     }
   }
@@ -284,8 +294,13 @@ export function planUpdates(schema: Schema, current: ReturnType<typeof readWorks
     const row = taskRows.get(id)
     if (!row || before === after) continue
     statusChanges.push({ id, before, after })
-    set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[after]))
+    initializeStatus.add(id)
     statuses.set(id, after)
+  }
+  // A new composite may immediately be doing or done. Emit the final value
+  // once, so verification never expects both a default and its replacement.
+  for (const id of initializeStatus) {
+    set(schema.tasks, taskRows.get(id)!, schema.tasks.status, selectCell(statusOptions[statuses.get(id)!]))
   }
   if (schema.taskFields) {
     const fields = schema.taskFields
@@ -569,14 +584,16 @@ export function avWorkspace(plugin: string) {
       const docs = await readTreeDocuments(legacy.trees.flatMap(tree => tree.nodes.map(node => node.docId)), true)
       const ids = legacy.trees.flatMap(tree => tree.nodes.map(node => node.docId))
       const validity = await documentValidity(ids)
-      if ([...validity.values()].some(state => state !== 'exists')) {
+      if (ids.some(id => !docs.has(id)) || [...validity.values()].some(state => state !== 'exists')) {
         throw new Error('旧任务树包含无法确认的文档；已保留旧数据，请检查后重试迁移。')
       }
-      if (empty) {
-        const { operations } = planUpdates(schema, current, legacy, docs, true, true)
-        await transaction(operations)
-      }
-      const migrated = readWorkspace(schema, await snapshot(schema), {})
+      const operations = empty ? planUpdates(schema, current, legacy, docs, true, true).operations : []
+      if (operations.length) await transaction(operations)
+      const migrated = await verifiedSnapshot(operations)
+      if (ids.some(id => {
+        const row = migrated.tasks.get(id)
+        return !row || !option(row, schema.tasks.status)
+      })) throw new Error('无法确认旧任务执行状态已迁移，已保留旧文件。')
       if (legacy.trees.some(tree => {
         const actual = migrated.workspace.trees.find(item => item.id === tree.id)
         return !actual || actual.name !== tree.name ||
@@ -671,6 +688,17 @@ export function avWorkspace(plugin: string) {
     return deleted
   }
 
+  async function verifiedSnapshot(operations: Operation[]) {
+    const data = await snapshot(schema)
+    const checked = readWorkspace(schema, data, {})
+    verifyOperations(operations, new Map([
+      [schema.tasks.avID, checked.allTaskRows],
+      [schema.trees.avID, rows(data.trees)],
+      [schema.edges.avID, rows(data.edges)],
+    ]))
+    return checked
+  }
+
   function hydrateDocuments(docs: Documents, statuses = current.statuses) {
     for (const [id, doc] of docs) {
       doc.status = statuses.get(id) ?? 'todo'
@@ -695,7 +723,8 @@ export function avWorkspace(plugin: string) {
         await cleanupDeleted(current.workspace, new Map(), previous)
       } catch (error) {
         if (!(error instanceof UnconfirmedDocuments)) throw error
-        return Object.assign(current.workspace, { readOnlyReason: error.message })
+        current.workspace.readOnlyReason = error.message
+        return structuredClone(current.workspace)
       }
       if (current.orphanEdges.length && !orphanReported) {
         orphanReported = true
@@ -728,16 +757,7 @@ export function avWorkspace(plugin: string) {
         throw new Error('原生任务或依赖在同步期间发生变化；已保留修改，请刷新后重试。')
       }
       await transaction(operations)
-      if (operations.length) {
-        const data = await snapshot(schema)
-        const checked = readWorkspace(schema, data, {})
-        verifyOperations(operations, new Map([
-          [schema.tasks.avID, checked.allTaskRows],
-          [schema.trees.avID, rows(data.trees)],
-          [schema.edges.avID, rows(data.edges)],
-        ]))
-        current = checked
-      }
+      if (operations.length) current = await verifiedSnapshot(operations)
       hydrateDocuments(docs)
       for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {
         doc.status = statuses.get(doc.id) ?? doc.status
@@ -753,6 +773,9 @@ export function avWorkspace(plugin: string) {
       if (!task) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
       await transaction([updateCell(schema.tasks, task, schema.tasks.status, selectCell(statusOptions[status]))])
       const checked = readWorkspace(schema, await snapshot(schema), {})
+      if (businessFingerprint(schema, latest, task.id) !== businessFingerprint(schema, checked, task.id)) {
+        throw new Error('写入状态期间其他原生数据发生变化，状态可能已保存，请刷新核对。')
+      }
       if (checked.tasks.get(id)?.id !== task.id || checked.statuses.get(id) !== status) throw new Error('任务状态写入未能确认，请刷新后重试。')
       current = checked
     },

@@ -73,3 +73,20 @@ test('unknown status never silently becomes todo and gets overwritten by aggrega
   data.tasks.keyValues.push(field('status','select',[cell(rowA,{mSelect:[{content:'待复核'}]})]))
   assert.throws(() => readWorkspace(schema, data, {}), /状态/)
 })
+
+test('new parent of a completed child receives one final status write', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = fixture([rowA],[rowB],docA)
+  data.edges.keyValues.forEach(field => { field.values = [] })
+  data.tasks.keyValues[0].values.shift()
+  data.tasks.keyValues[1].values.shift()
+  data.tasks.keyValues.push(field('status','select',[cell(rowB,{mSelect:[{content:'已完成'}]})]))
+  const initial = readWorkspace(schema,data,{})
+  const draft = structuredClone(initial.workspace)
+  draft.trees[0].nodes.push({docId:docA,title:'A',x:10,y:20})
+  const index = new Map([[docA,docs[0]],[docB,{...docs[1], ancestors:[docA]}]])
+  const writes = planUpdates(schema,initial,draft,index,true,false).operations
+    .filter((op:{keyID:string}) => op.keyID === 'status')
+  assert.equal(writes.length,1)
+  assert.equal(writes[0].data.mSelect[0].content,'已完成')
+})
