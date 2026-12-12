@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
+import { DECISION } from './decision'
 import { useDecisionLayout } from './decision-view'
 import { archivedTaskIds } from './archive'
 import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock, isComplete } from './graph'
@@ -91,7 +92,7 @@ const member = computed(() => memberTree.value?.nodes.find(node => node.docId ==
 watch(() => decisionView.value ? cardData.value.groups : undefined, groups => {
   if (!groups) return
   const visible = new Set(groups.flatMap(group => group.ids))
-  expanded.value = expanded.value.filter(id => visible.has(id))
+  if (expanded.value.length) expanded.value = groups.find(group => group.ids.includes(expanded.value[0]))?.ids ?? []
   // Keep a completed task's details briefly usable so it can be archived
   // even when the current filter no longer plots its card.
   if (selected.value && !visible.has(selected.value) && !isComplete(state.documents[selected.value]?.status)) selectNode('')
@@ -117,7 +118,18 @@ const deadlocked = computed(() => !!tree.value && hasExecutionDeadlock(tree.valu
 const incoming = computed(() => memberTree.value?.edges.filter(item => item.target === selected.value) ?? [])
 const outgoing = computed(() => memberTree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
-const execution = computed(() => executionByTree(state.workspace.trees, state.documents, aggregates.value)[selected.value])
+const executionMap = computed(() => decisionView.value ? matrix.projection.value.execution
+  : executionByTree(state.workspace.trees, state.documents, aggregates.value))
+const execution = computed(() => executionMap.value[selected.value])
+function timeLeft(id: string) {
+  const deadline = matrix.values.value?.get(id)?.deadline
+  if (cardData.value.archived.has(id) || aggregates.value[id]?.status === 'done') return '已完成'
+  if (deadline === undefined) return '无截止'
+  const diff = deadline - matrix.now.value
+  const hours = Math.abs(diff) / 3600000
+  const span = hours < 1 ? '不足 1 小时' : hours < 72 ? `${Math.floor(hours)} 小时` : `${Math.floor(hours / 24)} 天`
+  return (diff < 0 ? '逾期 ' : '剩余 ') + span
+}
 const completed = computed(() => tree.value?.nodes.filter(node => isComplete(state.documents[node.docId]?.status)).length ?? 0)
 const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成', archived: '已归档' }
 const statuses = ['todo', 'doing', 'done'] as const
@@ -595,7 +607,8 @@ function confirmRemoval() {
             <template v-if="expanded.length">
               <h2>{{ expanded.length }} 个相邻任务</h2>
               <button v-for="id in expanded" :key="id" class="tt-relation" @click="selectNode(id)">
-                <span>{{ titleOf(id) }}</span><small>{{ statusLabels[state.documents[id]?.status ?? 'todo'] }}</small>
+                <span>{{ titleOf(id) }}<br><small>{{ timeLeft(id) }} · 重要性 {{ matrix.values.value?.get(id)?.importance?.toFixed(1) ?? '未知' }}</small></span>
+                <small>{{ executionMap[id]?.global.status === 'blocked' ? '被阻塞' : statusLabels[cardData.archived.has(id) ? 'archived' : aggregates[id]?.status ?? 'todo'] }}</small>
               </button>
             </template>
             <template v-else-if="member">
@@ -606,10 +619,13 @@ function confirmRemoval() {
                 <p v-if="progress?.composite" class="tt-hint">聚合进度：{{ progress.done }}/{{ progress.total }} 项完成 · {{ Math.round(progress.percent) }}%</p>
                 <section v-if="decisionView && ownScore" class="tt-score">
                   <div><small>重要性</small><strong>{{ (matrixMode === 'raw' ? ownScore.base : recommendation?.importance)?.toFixed(2) ?? '—' }}</strong></div>
-                  <div><small>截止</small><strong>{{ dateText(matrixMode === 'raw' ? ownScore.ownDeadline : recommendation?.deadline, true) || '未设置' }}</strong></div>
+                  <div><small :class="{ 'tt-danger': cardData.overdue.has(selected) }">{{ recommendation?.deadlineSource ? '下游截止' : '自身截止' }} · {{ timeLeft(selected) }}</small><strong>{{ dateText(matrixMode === 'raw' ? ownScore.ownDeadline : recommendation?.deadline, true) || '未设置' }}</strong></div>
                   <details v-if="recommendation && (recommendation.importanceSource || recommendation.deadlineSource || recommendation.reachBonus)">
                     <summary>为什么在这里</summary>
                     <p>自身重要性 {{ ownScore.base ?? '未设置' }} · 自身截止 {{ dateText(ownScore.ownDeadline, true) || '未设置' }}</p>
+                    <p v-if="recommendation.weight">最高档 {{ recommendation.highest }} + 影响加分 {{ recommendation.reachBonus.toFixed(2) }}。已评级的硬后续共 {{ recommendation.downstreamCount }} 项，去重权重 {{ recommendation.weight }}。</p>
+                    <p v-if="recommendation.weight">按原始高 / 中 / 低分别计 {{ DECISION.weights.高 }} / {{ DECISION.weights.中 }} / {{ DECISION.weights.低 }}，权重达到 {{ DECISION.K }} 时获得一半档内加分。</p>
+                    <p v-if="recommendation.deadlineSource">取最早的下游截止，未扣除执行耗时。</p>
                     <button v-if="recommendation.importanceSource" class="tt-link" @click="open(recommendation.importanceSource)">重要性来源：{{ titleOf(recommendation.importanceSource) }} ↗</button>
                     <button v-if="recommendation.deadlineSource" class="tt-link" @click="open(recommendation.deadlineSource)">截止来源：{{ titleOf(recommendation.deadlineSource) }} ↗</button>
                   </details>

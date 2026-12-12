@@ -136,25 +136,40 @@ export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: 
 }
 
 export function dependenciesFor(tree: TaskTree, target: string, documents: Record<string, TaskDocument>, summaries?: Record<string, TaskAggregate>) {
-  if (!tree.edges.length && !tree.unresolvedHard?.length) return { hard: [], soft: [] }
-  const targets = new Set([target])
+  return dependencyLookup(tree, summaries ?? aggregateTasks(documents))(target)
+}
+
+/** Build once per execution snapshot. Keep original edge order for inherited constraints. */
+export function dependencyLookup(tree: TaskTree, aggregate: Record<string, TaskAggregate>) {
+  if (!tree.edges.length && !tree.unresolvedHard?.length) return () => ({ hard: [], soft: [] })
   const parents = new Map<string, string[]>()
-  for (const edge of tree.composition ?? []) parents.set(edge.source, [...(parents.get(edge.source) ?? []), edge.target])
-  const pendingTargets = [target]
-  while (pendingTargets.length) {
-    for (const parent of parents.get(pendingTargets.pop()!) ?? []) if (!targets.has(parent)) {
-      targets.add(parent)
-      pendingTargets.push(parent)
-    }
+  for (const edge of tree.composition ?? []) {
+    if (!parents.has(edge.source)) parents.set(edge.source, [])
+    parents.get(edge.source)!.push(edge.target)
   }
-  const aggregate = summaries ?? aggregateTasks(documents)
-  const pending = tree.edges.filter(edge => targets.has(edge.target) && aggregate[edge.source]?.status !== 'done')
+  const incoming = new Map<string, number[]>()
+  tree.edges.forEach((edge, index) => {
+    if (aggregate[edge.source]?.status === 'done') return
+    if (!incoming.has(edge.target)) incoming.set(edge.target, [])
+    incoming.get(edge.target)!.push(index)
+  })
   const members = new Set(tree.nodes.map(node => node.docId))
-  const unresolved: Dependency[] = (tree.unresolvedHard ?? []).filter(edge => !edge.target || !members.has(edge.target) || targets.has(edge.target))
-    .map(edge => ({ source: `未确认依赖 ${edge.id}`, target: edge.target ?? target, kind: 'hard' }))
-  return {
-    hard: [...pending.filter(edge => edge.kind === 'hard'), ...unresolved],
-    soft: pending.filter(edge => edge.kind === 'soft'),
+  return (target: string) => {
+    const targets = new Set([target])
+    const indices: number[] = []
+    for (const id of targets) {
+      for (const parent of parents.get(id) ?? []) targets.add(parent)
+      for (const index of incoming.get(id) ?? []) indices.push(index)
+    }
+    if (targets.size > 1) indices.sort((a, b) => a - b)
+    const pending = indices.map(index => tree.edges[index])
+    const unresolved: Dependency[] = (tree.unresolvedHard ?? [])
+      .filter(edge => !edge.target || !members.has(edge.target) || targets.has(edge.target))
+      .map(edge => ({ source: `未确认依赖 ${edge.id}`, target: edge.target ?? target, kind: 'hard' }))
+    return {
+      hard: [...pending.filter(edge => edge.kind === 'hard'), ...unresolved],
+      soft: pending.filter(edge => edge.kind === 'soft'),
+    }
   }
 }
 

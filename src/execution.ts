@@ -1,4 +1,4 @@
-import { aggregateTasks, dependenciesFor } from './graph.ts'
+import { aggregateTasks, dependencyLookup } from './graph.ts'
 import type { TaskAggregate, TaskDocument, TaskTree } from './graph.ts'
 import type { TaskStatus } from './graph.ts'
 
@@ -18,18 +18,21 @@ export function executionByTree(
   trees: TaskTree[], documents: Record<string, TaskDocument>, summaries: Record<string, TaskAggregate> = aggregateTasks(documents, trees),
 ): Record<string, { global: ExecutionResult; local: Record<string, ExecutionResult> }> {
   const results: Record<string, { global: ExecutionResult; local: Record<string, ExecutionResult> }> = {}
-  for (const tree of trees) for (const node of tree.nodes) {
-    const document = documents[node.docId]
-    const entry = results[node.docId] ??= { global: { status: 'not-applicable', blockers: [] }, local: {} }
-    if (!document || document.missing || summaries[node.docId]?.status === 'done') {
-      entry.local[tree.id] = { status: 'not-applicable', blockers: [] }
-      continue
+  for (const tree of trees) {
+    const dependencies = dependencyLookup(tree, summaries)
+    for (const node of tree.nodes) {
+      const document = documents[node.docId]
+      const entry = results[node.docId] ??= { global: { status: 'not-applicable', blockers: [] }, local: {} }
+      if (!document || document.missing || summaries[node.docId]?.status === 'done') {
+        entry.local[tree.id] = { status: 'not-applicable', blockers: [] }
+        continue
+      }
+      const blockers = dependencies(node.docId).hard.map(edge => ({
+        treeId: tree.id, treeName: tree.name, taskId: edge.source,
+        taskTitle: documents[edge.source]?.title ?? edge.source,
+      }))
+      entry.local[tree.id] = { status: blockers.length ? 'blocked' : 'executable', blockers }
     }
-    const blockers = dependenciesFor(tree, node.docId, documents, summaries).hard.map(edge => ({
-      treeId: tree.id, treeName: tree.name, taskId: edge.source,
-      taskTitle: documents[edge.source]?.title ?? edge.source,
-    }))
-    entry.local[tree.id] = { status: blockers.length ? 'blocked' : 'executable', blockers }
   }
   for (const entry of Object.values(results)) {
     const local = Object.values(entry.local)

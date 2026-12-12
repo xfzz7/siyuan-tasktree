@@ -27,7 +27,10 @@ export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], d
   }
   for (const tree of trees) {
     const children = new Map<string, string[]>()
-    for (const edge of tree.composition ?? []) children.set(edge.target, [...(children.get(edge.target) ?? []), edge.source])
+    for (const edge of tree.composition ?? []) {
+      if (!children.has(edge.target)) children.set(edge.target, [])
+      children.get(edge.target)!.push(edge.source)
+    }
     for (const edge of tree.edges) {
       put(relations, edge, tree.id)
       if (edge.kind !== 'hard') continue
@@ -39,7 +42,8 @@ export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], d
       // An aggregate prerequisite is satisfied by its leaves, and an incoming
       // aggregate constraint is inherited by its descendants. Composition alone
       // contributes no edge: it only expands an explicit hard constraint.
-      for (const source of descendants(edge.source)) for (const target of descendants(edge.target)) {
+      const targets = descendants(edge.target)
+      for (const source of descendants(edge.source)) for (const target of targets) {
         put(effective, { source, target, kind: 'hard' }, tree.id)
       }
     }

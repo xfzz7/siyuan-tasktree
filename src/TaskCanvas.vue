@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
-import { dependenciesFor, edgeId, isComplete } from './graph'
+import { dependencyLookup, edgeId, isComplete } from './graph'
 import { projectCanvas } from './canvas-projection'
 import type { Point, TaskAggregate, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
@@ -52,6 +52,7 @@ interface NodeAppearance {
   groupIds?: string[]
   labelVisible?: boolean
   lifted?: boolean
+  overdue?: boolean
 }
 type GraphNode = Node<NodeAppearance>
 const nodes = ref<GraphNode[]>([])
@@ -96,9 +97,10 @@ const focusNeighbors = computed(() => {
 const visualTree = computed(() => props.showArchived ? props.tree : withoutArchived(props.tree, props.archived))
 const projection = computed(() => projectCanvas(visualTree.value))
 
+const treeDependencies = computed(() => dependencyLookup(props.tree, props.aggregates))
 const treeNodes = computed<GraphNode[]>(() => projection.value.visible.map(node => {
   const doc = props.documents[node.docId]
-  const pending = dependenciesFor(props.tree, node.docId, props.documents, props.aggregates)
+  const pending = treeDependencies.value(node.docId)
   const aggregate = props.aggregates[node.docId]
   const box = projection.value.boxes.get(node.docId)!
   const parentId = projection.value.parent.get(node.docId)
@@ -141,12 +143,15 @@ const incomingNodes = computed<GraphNode[]>(() => {
     { id: '__matrix_axes', type: 'matrix-axes', position: { x: 0, y: 0 }, draggable: false, selectable: false, focusable: false, zIndex: -1,
       style: { width: `${matrixFrame.width}px`, height: `${matrixFrame.height}px`, pointerEvents: 'none' }, data: blank },
     ...m.groups.map(group => {
-      const id = group.ids[0], tone = m.tones[id], picked = group.ids.includes(props.selected)
-      const title = group.ids.length > 1 ? `${group.ids.length} 个任务` : props.documents[id]?.title ?? id
+      const picked = group.ids.includes(props.selected)
+      const id = picked ? props.selected : group.ids[0]
+      const tone = picked || group.ids.every(key => m.tones[key] === m.tones[id]) ? m.tones[id] : 'mixed'
+      const overdue = picked ? m.overdue.has(id) : group.ids.some(key => m.overdue.has(key))
+      const title = !picked && group.ids.length > 1 ? `${group.ids.length} 个任务` : props.documents[id]?.title ?? id
       return { id: group.id, type: 'matrix-point', position: { x: group.x - 14, y: group.y - 14 },
         draggable: false, connectable: false, selectable: false, zIndex: picked ? 5 : 2,
-        data: { ...blank, groupIds: group.ids, labelVisible: group.labelVisible, title, tone,
-          symbol: group.ids.length > 1 ? String(group.ids.length) : tone === 'done' ? '✓' : tone === 'locked' ? '▪' : tone === 'doing' ? '◐' : m.lifted.has(id) ? '↑' : '·',
+        data: { ...blank, overdue, groupIds: group.ids, labelVisible: group.labelVisible, title, tone,
+          symbol: group.ids.length > 1 ? String(group.ids.length) : tone === 'done' ? '✓' : tone === 'locked' ? '▣' : tone === 'doing' ? '◐' : m.lifted.has(id) ? '↑' : '·',
           focus: picked ? 'active' as const : undefined, width: 28, height: 28, lifted: m.lifted.has(id) } }
     }),
   ]
@@ -308,11 +313,11 @@ defineExpose({ fit })
     <template #node-matrix-point="{ id, data }">
       <div class="tt-matrix-card" :data-tone="data.tone" :data-focus="data.focus"
         :data-task-id="data.groupIds?.length === 1 ? data.groupIds[0] : undefined"
-        :title="data.title" :aria-label="data.title" role="button" tabindex="0"
+        :title="data.title" :aria-label="data.title + (data.overdue ? '，已逾期' : '')" role="button" tabindex="0"
         @click.stop="chooseNode(id)" @keydown.enter.stop.prevent="chooseNode(id)" @keydown.space.stop.prevent="chooseNode(id)">
         <Handle type="target" :position="Position.Left" /><span class="tt-matrix-dot">{{ data.symbol }}</span><Handle type="source" :position="Position.Right" />
-        <span v-if="data.groupIds?.length === 1" class="tt-matrix-label"
-          :class="{ 'is-quiet': zoomLevel < .54 || !data.labelVisible }">{{ data.title }}</span>
+        <span class="tt-matrix-label"
+          :class="{ 'is-quiet': zoomLevel < .54 || !data.labelVisible }"><b v-if="data.overdue" class="tt-danger">逾期 · </b>{{ data.title }}</span>
       </div>
     </template>
     <template #edge-task="edge"><TaskEdge v-bind="edge" /></template>

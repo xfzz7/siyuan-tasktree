@@ -1,16 +1,17 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { TaskDocument, TaskTree } from './graph'
 import { projectDecisionInputs } from './decision-projection'
-import { calculateDecisions, urgencyCoordinate } from './decision'
+import { DECISION, calculateDecisions, urgencyCoordinate } from './decision'
 import { groupDecisionPoints } from './decision-layout'
 import type { PointGroup } from './decision-layout'
-import { matrixFrame } from './matrix-frame'
+import { urgencyX, importanceY } from './matrix-frame'
 
 export interface DecisionView {
   groups: PointGroup[]
   lines: { source: string; target: string; kind: 'hard' | 'soft'; satisfied: boolean }[]
   tones: Record<string, 'locked' | 'done' | 'doing' | 'available'>
   archived: ReadonlySet<string>
+  overdue: ReadonlySet<string>
   lifted: ReadonlySet<string>
 }
 
@@ -37,28 +38,43 @@ export function useDecisionLayout(
   })
   const archived = computed(() => new Set(projection.value.tasks.filter(task =>
     task.finished && docs()[task.id]?.status === 'archived').map(task => task.id)))
+  const values = computed(() => mode.value === 'raw' ? own.value : scoring.value.decisions)
   const groups = computed(() => {
     const p = projection.value
-    const raw = mode.value === 'raw'
-    const values = raw ? own.value : scoring.value.decisions
-    if (!values) return []
-    const { left, top, plotWidth, plotHeight } = matrixFrame
-    return groupDecisionPoints(p.tasks.flatMap(task => {
+    const scores = values.value
+    if (!scores) return []
+    const points = groupDecisionPoints(p.tasks.flatMap(task => {
       const status = p.execution[task.id]?.global.status
       if (task.finished ? !(archived.value.has(task.id) ? showArchive.value : showDone.value) : filter.value === 'executable' && status !== 'executable') return []
-      const value = values.get(task.id)!
-      const importance = raw ? value.base : value.importance
-      const deadline = raw ? value.ownDeadline : value.deadline
+      const value = scores.get(task.id)!
+      const importance = value.importance
+      const deadline = value.deadline
       const urgency = deadline === undefined ? undefined : urgencyCoordinate(deadline, now.value)
-      const x = urgency === undefined ? 105 : left + plotWidth * urgency
-      const y = importance === undefined ? 780 : top + plotHeight * (100 - importance) / 100
-      return [{ id: task.id, x, y, region: `${urgency === undefined ? 'undated' : urgency >= .5 ? 'urgent' : 'later'}:${importance === undefined ? 'unrated' : importance >= 50 ? 'important' : 'other'}` }]
+      const x = urgency === undefined ? 90 : urgencyX(urgency)
+      const y = importance === undefined ? 780 : importanceY(importance)
+      return [{ id: task.id, x, y, region: `${urgency === undefined ? 'undated' : urgency >= .5 ? 'urgent' : 'later'}:${importance === undefined ? 'unrated' : importance >= DECISION.importanceBoundary ? 'important' : 'other'}` }]
     }))
+    // Put actionable work first in a cluster, then the earliest deadline.
+    // Keep the anchor (and its group ID) stable across status changes.
+    function rank(id: string) {
+      const status = p.execution[id]?.global.status
+      return status === 'executable' ? 0 : status === 'blocked' ? 1 : 2
+    }
+    for (const group of points) group.ids.sort((a, b) => {
+      const first = scores.get(a)!, second = scores.get(b)!
+      return rank(a) - rank(b) || (first.deadline ?? Infinity) - (second.deadline ?? Infinity) ||
+        (second.importance ?? 0) - (first.importance ?? 0) || a.localeCompare(b)
+    })
+    return points
   })
   const cardData = computed<DecisionView>(() => {
     const p = projection.value
     const tones: DecisionView['tones'] = Object.fromEntries(p.tasks.map(t => [t.id, t.finished ? 'done' :
       p.execution[t.id]?.global.status === 'blocked' ? 'locked' : docs()[t.id]?.status === 'doing' ? 'doing' : 'available']))
+    const overdue = new Set<string>()
+    for (const [id, d] of values.value ?? []) {
+      if (d.deadline !== undefined && d.deadline < now.value && tones[id] !== 'done') overdue.add(id)
+    }
     const lifted = new Set<string>()
     if (mode.value === 'action' && scoring.value.decisions) for (const [id, d] of scoring.value.decisions)
       if ((d.importance ?? 0) > (d.base ?? 0) || d.deadlineSource) lifted.add(id)
@@ -74,7 +90,7 @@ export function useDecisionLayout(
       unique.add(key)
       visibleLines.push({ source, target, kind: e.kind, satisfied: tones[e.source] === 'done' })
     }
-    return { groups: groups.value, lines: visibleLines, tones, archived: archived.value, lifted }
+    return { overdue, groups: groups.value, lines: visibleLines, tones, archived: archived.value, lifted }
   })
-  return { scope, mode, filter, lines, showDone, showArchive, own, scoring, cardData }
+  return { now, values, projection, scope, mode, filter, lines, showDone, showArchive, own, scoring, cardData }
 }
