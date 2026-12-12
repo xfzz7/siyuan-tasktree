@@ -20,3 +20,19 @@ export function removedMemberships(before: Workspace, after: Workspace, document
   }
   return removed
 }
+
+/** What a removal dialog is authorizing. A loss of a membership in a
+ * different tree can turn a harmless detach into a final row deletion. */
+export function removalContext(trees: Workspace['trees'], treeId: string) {
+  const tree = trees.find(item => item.id === treeId)
+  if (!tree) throw new Error('这张任务树已不存在。')
+  const members = new Set(tree.nodes.map(n => n.docId))
+  return JSON.stringify([
+    tree.id, tree.name,
+    tree.nodes.map(node => [node.docId, !!node.automatic]).sort(),
+    (tree.composition ?? []).map(edge => [edge.source, edge.target]).sort(),
+    [...tree.edges, ...(tree.hiddenHard ?? [])].map(e => [e.source, e.target, e.kind]).sort(),
+    trees.filter(other => other !== tree).flatMap(other =>
+      other.nodes.filter(node => members.has(node.docId)).map(node => [other.id, node.docId])).sort(),
+  ])
+}

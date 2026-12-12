@@ -353,6 +353,9 @@ export function saveNodePosition(tree: TaskTree, id: string, point: Point) {
 export function removeMember(tree: TaskTree, docId: string) {
   tree.nodes = tree.nodes.filter(node => node.docId !== docId)
   tree.edges = tree.edges.filter(edge => edge.source !== docId && edge.target !== docId)
+  if (tree.childKinds) for (const key of Object.keys(tree.childKinds)) {
+    if (key.split(':').includes(docId)) delete tree.childKinds[key]
+  }
 }
 
 // Keep the node position and manual dependencies, without merging into an existing projected node.

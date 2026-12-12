@@ -1,3 +1,4 @@
+import { removalContext } from './membership'
 import { reactive } from 'vue'
 import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
@@ -195,12 +196,34 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  function removeNode(id: string, docId: string) {
-    return editGraph(id, (tree, graph) => {
-      if (!graph.nodes.some(node => node.docId === docId)) throw new Error('这张任务树中已没有该节点。')
-      removeMember(tree, docId)
-      if (!tree.excluded?.includes(docId)) (tree.excluded ??= []).push(docId)
+  function prepareRemoval(treeId: string, docId?: string) {
+    const context = removalContext(state.workspace.trees, treeId)
+    return async () => serialize(async () => {
+      const draft = await loadDraft()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+      const index = await documentIndex(draft)
+      const docs = [...index.values()]
+      const graphs = draft.trees.map(tree => withSubtasks(tree, docs))
+      if (context !== removalContext(graphs, treeId)) {
+        throw new Error('任务树、依赖或共享归属已改变。请关闭对话框，刷新并重新确认。')
+      }
+      if (docId !== undefined) {
+        const graph = graphs.find(tree => tree.id === treeId)!
+        if (!graph.nodes.some(node => node.docId === docId)) throw new Error('这张任务树中已没有该节点。')
+        const tree = draft.trees.find(tree => tree.id === treeId)!
+        removeMember(tree, docId)
+        if (!tree.excluded?.includes(docId)) (tree.excluded ??= []).push(docId)
+      } else {
+        draft.trees = draft.trees.filter(tree => tree.id !== treeId)
+      }
+      ensureActive()
+      await storage.sync(draft, index, true)
+      publish(draft, docs)
     })
+  }
+
+  function removeNode(treeId: string, docId: string) {
+    return prepareRemoval(treeId, docId)()
   }
 
   async function moveNode(id: string, docId: string, point: Point) {
@@ -384,7 +407,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

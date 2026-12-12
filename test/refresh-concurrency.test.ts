@@ -208,3 +208,25 @@ test('matrix rechecks global blockers at commit time while local actions retain 
   strictEqual(staleAttempt,true)
   strictEqual(writes,1)
 })
+
+test('a dialog cannot silently change from detach to final deletion', async t => {
+  const original = globalThis.fetch
+  t.after(()=>{ globalThis.fetch = original })
+  globalThis.fetch = async (_url, options) => Response.json({ code:0,
+    data:JSON.parse(String(options?.body)).stmt.includes('b.id IN') ? [{id:'a',box:'book',path:'/a.sy',content:'A'}] : [] })
+  const trees = ['one','two'].map(id=>({id, name:id, nodes:[{docId:'a',title:'A',x:0,y:0}],edges:[]}))
+  let writes = 0
+  const model = createWorkspace({
+    async load() { return { version:1, trees:structuredClone(trees) } },
+    async sync(_w:unknown, _d:unknown, edit:boolean) { if (edit) writes++ },
+    dashboardID() { return '' },
+  })
+  await model.refresh()
+  const pending = model.prepareRemoval('one','a')
+  trees.pop()
+  await model.refresh()
+  strictEqual(await pending().then(()=>false,(e:Error)=>e.message.includes('共享归属')),true)
+  strictEqual(writes,0)
+  await model.removeNode('one','a')
+  strictEqual(writes,1)
+})

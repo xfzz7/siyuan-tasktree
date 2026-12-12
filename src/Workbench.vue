@@ -284,8 +284,11 @@ async function run(action: () => Promise<unknown>, inDialog = false) {
   }
 }
 
+let pendingRemoval: (() => Promise<void>) | undefined
 async function openDialog(kind: typeof mode.value) {
   if (treeMenu.value) treeMenu.value.open = false
+  pendingRemoval = kind === 'delete-tree' ? props.model.prepareRemoval(deletingTree.value!.id)
+    : kind === 'remove-node' ? props.model.prepareRemoval(treeId.value, selected.value) : undefined
   mode.value = kind
   dialogError.value = ''
   if (kind !== 'pick') replacement.value = ''
@@ -300,6 +303,7 @@ async function openDialog(kind: typeof mode.value) {
 }
 
 function closeDialog() {
+  pendingRemoval = undefined
   requested.value = ''
   dialog.value?.close()
   mode.value = ''
@@ -457,15 +461,9 @@ function deleteEdge() {
 
 function confirmRemoval() {
   void run(async () => {
-    if (mode.value === 'delete-tree') {
-      const id = deletingTree.value?.id
-      if (!id) throw new Error('请选择要删除的任务树。')
-      await props.model.edit(workspace => { workspace.trees = workspace.trees.filter(item => item.id !== id) })
-    } else {
-      const id = selected.value
-      await props.model.removeNode(treeId.value, id)
-      selectNode('')
-    }
+    if (!pendingRemoval) throw new Error('请重新选择要移除的任务或任务树。')
+    await pendingRemoval()
+    selectNode('')
     closeDialog()
   }, true)
 }

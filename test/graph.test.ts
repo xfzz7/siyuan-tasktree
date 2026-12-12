@@ -57,3 +57,10 @@ test('rejects malformed persisted workspace instead of replacing it with empty d
   assert.throws(() => parseWorkspace({ version: 1, trees: [fixture(), fixture()] }), /配置/)
   assert.throws(() => parseWorkspace({ version: 1, trees: [{ ...fixture(), edges: [{ source: 'a', target: 'x', kind: 'hard' }] }] }), /依赖/)
 })
+
+test('explicit removal does not resurrect legacy overrides when the member rejoins', () => {
+  const t = fixture()
+  t.childKinds = {'a:b':'hard','c:a':'soft','c:d':'hard'}
+  removeMember(t,'a')
+  assert.deepEqual(t.childKinds,{'c:d':'hard'})
+})
