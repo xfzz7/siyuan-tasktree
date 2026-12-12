@@ -122,8 +122,9 @@ export function createWorkspace(storage: Persistence) {
     return serialize(async () => {
       const draft = await loadDraft()
       if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+      const original = draft.trees.flatMap(tree => tree.nodes.map(node => node.docId))
       await change(draft)
-      const documents = await documentIndex(draft)
+      const documents = await readTreeDocuments([...original, ...draft.trees.flatMap(tree => tree.nodes.map(node => node.docId))])
       await storage.sync(draft, documents, true)
       publish(draft, [...documents.values()])
     })

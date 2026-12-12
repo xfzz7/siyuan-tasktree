@@ -85,6 +85,12 @@ export function parseSchema(docID: string, raw: string) {
       !idPattern.test((schema[key] as unknown as Record<string, string>)[field])))) {
     throw new Error('TaskTree 数据库配置无效。')
   }
+  // IDs of the same type can still name different business roles. In
+  // particular, explicit and computed memberships must never alias.
+  const addresses = fields.flatMap(role => Object.keys(shape[role]).map(key =>
+    (schema[role] as unknown as Record<string, string>)[key]))
+  addresses.push(...Object.values(schema.taskFields ?? {}), ...Object.values(schema.edgeDocuments ?? {}))
+  if (new Set(addresses).size !== addresses.length) throw new Error('TaskTree 数据库配置存在重复地址，已停止写入。')
   const legacy = schema as Schema & { archived?: unknown; excluded?: unknown }
   delete legacy.archived
   delete legacy.excluded
