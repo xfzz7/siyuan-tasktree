@@ -64,4 +64,38 @@ const newID = (await getRows()).find(item=>item.doc===child)?.id
 assert.ok(newID && newID!==taskID,'fresh session creates a new row, not a restored row')
 assert.equal(readmitted.get(child)?.status,'todo')
 assert.equal(readmitted.get(child)?.attributes?.importance,undefined)
+// Two independent adapters, sharing only the real kernel. An old draft must
+// not overwrite a newer write, even when the edit is in another field.
+const concurrent = avWorkspace('siyuan-tasktree')
+await concurrent.load()
+await store.setAttribute(child, 'importance', '中')
+await store.setAttribute(child, 'duration', 35)
+await assert.rejects(concurrent.setStatus(child, 'doing'), /发生变化/)
+const fresh = await concurrent.load()
+const latest = await readTreeDocuments([root])
+await concurrent.sync(fresh, latest, false)
+assert.equal(latest.get(child).attributes.duration, 35)
+assert.equal(latest.get(child).attributes.importance, '中')
+assert.equal(latest.get(child).status, 'todo')
+
+const transport = globalThis.fetch
+const counts = {}
+let swallow = false
+globalThis.fetch = async (url, options) => {
+  counts[url] = (counts[url] ?? 0) + 1
+  if (swallow && url === '/api/transactions') return Response.json({code:0, data:null})
+  return transport(url, options)
+}
+try {
+  const snapshot = await concurrent.load()
+  const unchanged = await readTreeDocuments([root])
+  await concurrent.sync(snapshot, unchanged, false)
+  assert.equal(counts['/api/transactions'] ?? 0, 0, 'unchanged refresh should not write')
+  console.log('Stable refresh', counts)
+  swallow = true
+  await assert.rejects(concurrent.setAttribute(child,'duration',50), /未能确认/)
+  snapshot.trees[0].name = 'Uncommitted'
+  await assert.rejects(concurrent.sync(snapshot, unchanged, true), /未完整应用/)
+} finally { globalThis.fetch = transport }
+assert.notEqual((await concurrent.load()).trees[0].name, 'Uncommitted')
 console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true,noStoredExclusions:true,lastTreeRemoval:true}));await rm(temp,{recursive:true,force:true})
