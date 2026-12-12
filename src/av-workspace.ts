@@ -1,10 +1,12 @@
+import { removedMemberships } from './membership'
+import { verifyOperations } from './native-verification'
 import { isEmptyLocalWorkspace, isUntouchedStarterDocument, starterTitle } from './first-install'
 import { insertRows, nodeID, primary, readDatabase, relationCell, removeRows, rows, selectCell, textCell, transaction, updateCell, checkboxCell } from './av'
 import type { Cell, DatabaseRef, Operation, Row } from './av'
-import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, schemaAttrs, sourceOptions, statusOptions } from './av-schema'
+import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, sourceOptions, statusOptions } from './av-schema'
 import type { Schema } from './av-schema'
 import { formatDashboard } from './av-dashboard'
-import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
+import { aggregateTasks, constraintEdges, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { documentValidity, jsonFile, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
 import { pruneDeletedDocuments } from './deleted-documents'
@@ -43,6 +45,18 @@ async function snapshot(schema: Schema) {
   for (const role of databaseRoles) {
     if (!hasConfiguredFields(schema[role], databases[role])) throw new Error('TaskTree 数据库缺少配置中的字段。')
   }
+  const { tasks: taskRef, trees: treeRef, edges: edgeRef } = schema
+  const relations = [
+    [databases.tasks, taskRef.explicit, treeRef.avID], [databases.tasks, taskRef.effective, treeRef.avID],
+    [databases.edges, edgeRef.tree, treeRef.avID], [databases.edges, edgeRef.source, taskRef.avID],
+    [databases.edges, edgeRef.target, taskRef.avID],
+  ] as const
+  for (const [db, id, target] of relations) {
+    const field = db.keyValues.find(item => item.key.id === id)?.key
+    if (field?.type !== 'relation' || field.relation?.avID !== target) {
+      throw new Error('TaskTree 原生关联字段或指向的数据库已改变，请检查配置。')
+    }
+  }
   return databases
 }
 
@@ -67,7 +81,7 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
     if (byTree.has(id)) throw new Error('TaskTree 数据库中存在重复的任务树 ID。')
     treeIDs.set(row.id, id)
     treeRows.set(id, row)
-    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [], excluded: [...(schema.excluded?.[id] ?? [])] })
+    byTree.set(id, { ...layouts[id], id, name, nodes: [], edges: [] })
   }
   for (const row of allTaskRows.values()) {
     const block = row.cells.get(taskPrimary)?.block
@@ -78,8 +92,12 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
     if (tasks.has(docID)) throw new Error('TaskTree 数据库中存在重复的文档绑定。')
     tasks.set(docID, row)
     docIDs.set(row.id, docID)
+    const status = option(row, schema.tasks.status)
+    if (status && !Object.values(statusOptions).some(value => value.name === status)) {
+      throw new Error('任务总库存在无法识别的状态，请检查原生状态选项后刷新。')
+    }
     statuses.set(docID, readOption(statusOptions, option(row, schema.tasks.status), 'todo'))
-    for (const treeItem of relation(row, schema.tasks.explicit)) {
+    for (const treeItem of new Set(relation(row, schema.tasks.explicit))) {
       const tree = byTree.get(treeIDs.get(treeItem) ?? '')
       if (!tree) continue
       const point = layouts[tree.id]?.positions?.[docID] ?? tree.childPositions?.[docID] ?? { x: 0, y: tree.nodes.length * 108 }
@@ -114,6 +132,10 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
       }
       continue
     }
+    const sourceName = option(row, schema.edges.origin)
+    if (sourceName && !Object.values(sourceOptions).some(item => item.name === sourceName)) {
+      throw new Error('依赖来源无法识别，已保留原生关系，请检查依赖清单。')
+    }
     const origin = readOption<Origin>(sourceOptions, option(row, schema.edges.origin), 'manual')
     const kind = readOption(kindOptions, option(row, schema.edges.kind), 'soft')
     const key = edgeKey({ tree: tree.id, source, target, kind, origin })
@@ -130,23 +152,33 @@ export function readWorkspace(schema: Schema, data: Awaited<ReturnType<typeof sn
 
 // Compare the source cells used by a planned write. Derived cells may change
 // independently and are deliberately excluded from this conflict check.
-function businessFingerprint(schema: Schema, current: ReturnType<typeof readWorkspace>) {
-  const cells = (row: Row, keys: (string | undefined)[]) => keys.map(key => key ? row.cells.get(key) ?? null : null)
+function businessFingerprint(schema: Schema, current: ReturnType<typeof readWorkspace>, changingStatusRow?: string) {
+  const cells = (row: Row, keys: (string | undefined)[]) => keys.map(key => {
+    const cell = key ? row.cells.get(key) : undefined
+    // SiYuan touches the primary cell timestamps when any field in its row
+    // changes. Preserve the document binding and title when checking our write.
+    if (row.id === changingStatusRow && key === current.taskPrimary && cell?.block) {
+      const { id, content, refSubtype } = cell.block
+      return [cell.id, id, content, refSubtype, cell.isDetached]
+    }
+    return cell ?? null
+  })
   const ordered = (entries: [string, unknown][]) => entries.sort(([a], [b]) => a.localeCompare(b))
   return JSON.stringify({
-    trees: ordered([...current.treeRows].map(([id, row]) => [id, cells(row, [current.treePrimary, schema.trees.legacyID])])),
-    tasks: ordered([...current.allTaskRows].map(([id, row]) => [id, cells(row, [current.taskPrimary, schema.tasks.status, schema.tasks.explicit, schema.tasks.effective, schema.tasks.document,
+    trees: ordered([...current.treeRows].map(([id, row]) => [id, [row.id, ...cells(row, [current.treePrimary, schema.trees.legacyID])]])),
+    tasks: ordered([...current.allTaskRows].map(([id, row]) => [id, cells(row, [current.taskPrimary, id === changingStatusRow ? undefined : schema.tasks.status, schema.tasks.explicit, schema.tasks.effective, schema.tasks.document,
       schema.taskFields?.importance, schema.taskFields?.scheduled, schema.taskFields?.due, schema.taskFields?.duration])])),
     edges: ordered([...current.edges.values(), ...current.orphanEdges].map(row => [row.id,
       cells(row, [schema.edges.tree, schema.edges.source, schema.edges.target, schema.edges.kind, schema.edges.origin, schema.edgeDocuments?.source, schema.edgeDocuments?.target])])),
   })
 }
 
-function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, workspace: Workspace, docs: Documents,
+export function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, workspace: Workspace, docs: Documents,
   writeSources: boolean, migrate: boolean) {
   const operations: Operation[] = []
   const treeRows = new Map(current.treeRows)
   const taskRows = new Map(current.tasks)
+  const initializeStatus = new Set<string>()
   const statuses = new Map(current.statuses)
 
   function insert(ref: DatabaseRef, id: string, document?: TaskDocument, title?: string): Row {
@@ -176,21 +208,18 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   const explicit = new Map<string, string[]>()
   const effective = new Map<string, string[]>()
   const required = new Map<string, string>()
-  // Exclusion is a per-tree presentation/membership choice. It must not remove
-  // descendants from the shared composition of a task that is still in a tree.
+  // Use actual memberships for both composition and native row lifetime.
+  const projected: TaskTree[] = []
   const globalTasks = new Map<string, TaskDocument>()
   const targetEdges = new Map<string, { edge: StoredEdge; effective: boolean }>()
   for (const tree of workspace.trees) {
     const treeItem = treeRows.get(tree.id)!.id
     const graph = withSubtasks(tree, [...docs.values()])
-    const globalGraph = withSubtasks({ ...tree, excluded: [] }, [...docs.values()])
+    projected.push(graph)
     const missing = new Map((tree.missingDocuments ?? []).map(doc => [doc.id, doc]))
-    for (const node of globalGraph.nodes) {
+    for (const node of graph.nodes) {
       const doc = docs.get(node.docId) ?? missing.get(node.docId)
       if (doc) globalTasks.set(node.docId, docs.has(node.docId) ? doc : { ...doc, missing: true })
-      required.set(node.docId, node.title)
-    }
-    for (const node of graph.nodes) {
       required.set(node.docId, node.title)
       effective.set(node.docId, [...(effective.get(node.docId) ?? []), treeItem])
       if (!node.automatic) explicit.set(node.docId, [...(explicit.get(node.docId) ?? []), treeItem])
@@ -201,7 +230,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       const stored = { source: edge.source, target: edge.target, kind: edge.kind, tree: tree.id, origin }
       targetEdges.set(edgeKey(stored), { edge: stored, effective: active })
     }
-    const activeManual = new Set(graph.edges.filter(edge => !edge.hierarchy).map(edge => edge.source + ':' + edge.target))
+    const activeManual = new Set(constraintEdges(graph).filter(edge => !edge.hierarchy).map(edge => edge.source + ':' + edge.target))
     const activeParent = new Set(graph.edges.filter(edge => edge.hierarchy).map(edge => edge.source + ':' + edge.target))
     for (const edge of tree.edges) record(edge, 'manual', activeManual.has(edge.source + ':' + edge.target))
     for (const [parentChild, kind] of Object.entries(tree.childKinds ?? {})) {
@@ -216,11 +245,17 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
   const knownTreeItems = new Set([...treeRows.values()].map(row => row.id))
   const removedTasks = new Set<string>()
   if (writeSources && !migrate) {
+    const lost = removedMemberships(current.workspace, workspace, [...docs.values()])
     for (const [id, row] of current.tasks) {
+      const lostTrees = lost.get(id)
+      if (!lostTrees) continue
       const explicitItems = relation(row, schema.tasks.explicit)
       const previousItems = [...explicitItems, ...relation(row, schema.tasks.effective)]
-      if (required.has(id) || effective.has(id) || explicitItems.some(item => !knownTreeItems.has(item)) ||
-        !previousItems.some(item => knownTreeItems.has(item))) continue
+      // Only retire a previously enrolled row during an explicit edit.
+      // Dormant edges do not keep it alive; resolved incident edges are
+      // removed below with the row, while unrelated or ambiguous data stays.
+      if (effective.has(id) || previousItems.some(item => !knownTreeItems.has(item)) ||
+        ![...lostTrees].some(treeId => previousItems.includes(treeRows.get(treeId)!.id))) continue
       removedTasks.add(row.id)
       taskRows.delete(id)
       required.delete(id)
@@ -239,7 +274,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     if (!text(row, schema.tasks.document)) set(schema.tasks, row, schema.tasks.document, textCell(id))
     if (!statuses.has(id) || (migrate && !option(row, schema.tasks.status))) {
       const status = migrate ? doc?.status ?? 'todo' : 'todo'
-      set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[status]))
+      initializeStatus.add(id)
       statuses.set(id, status)
     }
   }
@@ -249,19 +284,27 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
     ...doc, status: doc.missing ? 'todo' : statuses.get(id) ?? 'todo',
   }]))
   const statusChanges: { id: string; before: TaskStatus; after: TaskStatus }[] = []
-  for (const [id, aggregate] of Object.entries(aggregateTasks(input))) {
-    if (!aggregate.composite || statuses.get(id) === aggregate.status) continue
+  const aggregates = aggregateTasks(input, projected)
+  for (const [id, aggregate] of Object.entries(aggregates)) {
+    if (!aggregate.composite) continue
+    const before = statuses.get(id) ?? 'todo'
+    // A completed parent may be archived independently. Reopening a child
+    // makes the parent active again, so its computed status replaces archive.
+    const after = before === 'archived' && aggregate.status === 'done' ? 'archived' : aggregate.status
     const row = taskRows.get(id)
-    if (!row) continue
-    statusChanges.push({ id, before: statuses.get(id) ?? 'todo', after: aggregate.status })
-    set(schema.tasks, row, schema.tasks.status, selectCell(statusOptions[aggregate.status]))
-    statuses.set(id, aggregate.status)
+    if (!row || before === after) continue
+    statusChanges.push({ id, before, after })
+    initializeStatus.add(id)
+    statuses.set(id, after)
+  }
+  // A new composite may immediately be doing or done. Emit the final value
+  // once, so verification never expects both a default and its replacement.
+  for (const id of initializeStatus) {
+    set(schema.tasks, taskRows.get(id)!, schema.tasks.status, selectCell(statusOptions[statuses.get(id)!]))
   }
   if (schema.taskFields) {
     const fields = schema.taskFields
-    const projected = workspace.trees.map(tree => withSubtasks(tree, [...docs.values()]))
-    const execution = executionByTree(projected, input)
-    const aggregate = aggregateTasks(input)
+    const execution = executionByTree(projected, input, aggregates)
     const executionOptions = { executable: { name: '可执行', color: '4' }, blocked: { name: '被阻塞', color: '6' }, 'not-applicable': { name: '不适用', color: '1' } }
     const urgencyOptions = { overdue: { name: '逾期', color: '6' }, urgent: { name: '紧急', color: '5' }, approaching: { name: '临近', color: '3' }, later: { name: '暂不紧急', color: '1' } }
     for (const [id, row] of taskRows) {
@@ -271,7 +314,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       if (option(row, fields.execution) !== desired.name) set(schema.tasks, row, fields.execution, selectCell(desired))
       if (fields.board) {
         const name = boardStatus(statuses.get(id) ?? 'todo', result.status)
-        const colors = { 已完成: '1', 被阻塞: '6', 进行中: '3', 可开始: '4' }
+        const colors = { 已归档: '7', 已完成: '1', 被阻塞: '6', 进行中: '3', 可开始: '4' }
         const board = name ? { name, color: colors[name] } : undefined
         if (option(row, fields.board) !== board?.name) set(schema.tasks, row, fields.board, board ? selectCell(board) : { type: 'select', mSelect: [] })
       }
@@ -281,7 +324,7 @@ function planUpdates(schema: Schema, current: ReturnType<typeof readWorkspace>, 
       const level = urgency(due && { timestamp: due.end ?? due.timestamp, hasTime: due.hasTime })
       const choice = level === 'unset' ? undefined : urgencyOptions[level]
       if (option(row, fields.urgency) !== choice?.name) set(schema.tasks, row, fields.urgency, choice ? selectCell(choice) : { type: 'select', mSelect: [] })
-      const composite = !!aggregate[id]?.composite
+      const composite = !!aggregates[id]?.composite
       if (Boolean(row.cells.get(fields.composite)?.checkbox?.checked) !== composite) set(schema.tasks, row, fields.composite, checkboxCell(composite))
     }
   }
@@ -349,7 +392,7 @@ export function avWorkspace(plugin: string) {
   let orphanReported = false
   let viewWarningShown = false
 
-  async function ensureEdgeDocumentFields() {
+  async function ensureEdgeDocumentFields(data: Awaited<ReturnType<typeof snapshot>>) {
     // Persist IDs before creating fields so interruption can retry the same IDs.
     if (!schema.edgeDocuments) {
       schema = { ...schema, edgeDocuments: { source: nodeID(), target: nodeID() } }
@@ -357,7 +400,6 @@ export function avWorkspace(plugin: string) {
       schema = await readSchema(schema.docID)
     }
     const fields = schema.edgeDocuments!
-    let data = await snapshot(schema)
     for (const [id, name] of [[fields.source, '前置文档 ID（TaskTree）'], [fields.target, '后续文档 ID（TaskTree）']]) {
       const existing = data.edges.keyValues.find(field => field.key.id === id)
       if (existing && existing.key.type !== 'text') throw new Error(`TaskTree 依赖字段「${name}」类型不正确。`)
@@ -505,8 +547,7 @@ export function avWorkspace(plugin: string) {
     if (schema.ready) {
       // A failed or incomplete snapshot is never evidence that the AV should
       // be recreated from a stale backup.
-      await snapshot(schema)
-      await ensureEdgeDocumentFields()
+      await ensureEdgeDocumentFields(await snapshot(schema))
       schema = await migrateTaskFields(schema)
       await migrateLegacyFiles()
       await prepareDashboard()
@@ -523,7 +564,7 @@ export function avWorkspace(plugin: string) {
     }
     await installSchema(schema)
     await prepareDashboard()
-    await ensureEdgeDocumentFields()
+    await ensureEdgeDocumentFields(await snapshot(schema))
     const legacy = parseWorkspace(await legacyFile.load())
     current = readWorkspace(schema, await snapshot(schema), {})
     if (legacy.trees.length) {
@@ -533,7 +574,7 @@ export function avWorkspace(plugin: string) {
       const existingTrees = current.workspace.trees
       const exact = existingTrees.length === legacy.trees.length && existingTrees.every(tree => {
         const old = legacy.trees.find(item => item.id === tree.id)
-        return !!old && old.name === tree.name && !tree.excluded?.length &&
+        return !!old && old.name === tree.name &&
           sameSet(tree.nodes.map(node => node.docId), old.nodes.map(node => node.docId)) &&
           sameSet(tree.edges.map(edge => JSON.stringify(edge)), old.edges.map(edge => JSON.stringify(edge))) &&
           JSON.stringify(Object.entries(tree.childKinds ?? {}).sort()) === JSON.stringify(Object.entries(old.childKinds ?? {}).sort())
@@ -543,14 +584,16 @@ export function avWorkspace(plugin: string) {
       const docs = await readTreeDocuments(legacy.trees.flatMap(tree => tree.nodes.map(node => node.docId)), true)
       const ids = legacy.trees.flatMap(tree => tree.nodes.map(node => node.docId))
       const validity = await documentValidity(ids)
-      if ([...validity.values()].some(state => state !== 'exists')) {
+      if (ids.some(id => !docs.has(id)) || [...validity.values()].some(state => state !== 'exists')) {
         throw new Error('旧任务树包含无法确认的文档；已保留旧数据，请检查后重试迁移。')
       }
-      if (empty) {
-        const { operations } = planUpdates(schema, current, legacy, docs, true, true)
-        await transaction(operations)
-      }
-      const migrated = readWorkspace(schema, await snapshot(schema), {})
+      const operations = empty ? planUpdates(schema, current, legacy, docs, true, true).operations : []
+      if (operations.length) await transaction(operations)
+      const migrated = await verifiedSnapshot(operations)
+      if (ids.some(id => {
+        const row = migrated.tasks.get(id)
+        return !row || !option(row, schema.tasks.status)
+      })) throw new Error('无法确认旧任务执行状态已迁移，已保留旧文件。')
       if (legacy.trees.some(tree => {
         const actual = migrated.workspace.trees.find(item => item.id === tree.id)
         return !actual || actual.name !== tree.name ||
@@ -604,7 +647,6 @@ export function avWorkspace(plugin: string) {
     }
     for (const tree of workspace.trees) {
       for (const node of tree.nodes) ids.add(node.docId)
-      for (const id of tree.excluded ?? []) ids.add(id)
     }
     const all = [...ids].filter(id => validID.test(id))
     const validity = await documentValidity(all)
@@ -641,13 +683,20 @@ export function avWorkspace(plugin: string) {
     const existingTaskRows = [...current.tasks.values()].filter(row => rowIDs.has(row.id)).map(row => row.id)
     if (existingTaskRows.length) operations.push(removeRows(schema.tasks, existingTaskRows))
     pruneDeletedDocuments(workspace, deleted)
-    const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length).map(tree => [tree.id, tree.excluded!]))
-    const nextSchema = { ...schema, excluded }
-    if (JSON.stringify(schema.excluded ?? {}) !== JSON.stringify(excluded)) operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
     await transaction(operations)
-    schema = nextSchema
     current = readWorkspace(schema, await snapshot(schema), {})
     return deleted
+  }
+
+  async function verifiedSnapshot(operations: Operation[]) {
+    const data = await snapshot(schema)
+    const checked = readWorkspace(schema, data, {})
+    verifyOperations(operations, new Map([
+      [schema.tasks.avID, checked.allTaskRows],
+      [schema.trees.avID, rows(data.trees)],
+      [schema.edges.avID, rows(data.edges)],
+    ]))
+    return checked
   }
 
   function hydrateDocuments(docs: Documents, statuses = current.statuses) {
@@ -668,19 +717,20 @@ export function avWorkspace(plugin: string) {
     async load() {
       const previous = current
       await initialize()
-      schema = await readSchema(schema.docID)
+      schema = await readSchema(schema.docID, true)
       current = readWorkspace(schema, await snapshot(schema), {})
       try {
         await cleanupDeleted(current.workspace, new Map(), previous)
       } catch (error) {
         if (!(error instanceof UnconfirmedDocuments)) throw error
-        return Object.assign(current.workspace, { readOnlyReason: error.message })
+        current.workspace.readOnlyReason = error.message
+        return structuredClone(current.workspace)
       }
       if (current.orphanEdges.length && !orphanReported) {
         orphanReported = true
         await request('notification/pushMsg', { msg: 'TaskTree 发现端点不完整的依赖；已保留，请在原生依赖库中检查。', timeout: 10000 }).catch(() => undefined)
       }
-      return current.workspace
+      return structuredClone(current.workspace)
     },
     async sync(workspace: Workspace, docs: Documents, writeSources: boolean) {
       if (current.workspace.readOnlyReason || workspace.readOnlyReason) {
@@ -690,15 +740,13 @@ export function avWorkspace(plugin: string) {
       }
       const deleted = await cleanupDeleted(workspace, docs)
       for (const id of deleted) docs.delete(id)
+      if (workspace.trees.some(tree => tree.nodes.some(node => !docs.has(node.docId)))) {
+        throw new Error('显式任务文档读取不完整，已暂停同步。请检查索引后刷新。')
+      }
       const { operations, statuses } = planUpdates(schema, current, workspace, docs, writeSources, false)
-      let nextSchema = schema
-      if (writeSources) {
-        const excluded = Object.fromEntries(workspace.trees.filter(tree => tree.excluded?.length)
-          .map(tree => [tree.id, tree.excluded!]))
-        if (JSON.stringify(schema.excluded ?? {}) !== JSON.stringify(excluded)) {
-          nextSchema = { ...schema, excluded }
-          operations.unshift({ action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(nextSchema)) })
-        }
+      if (!operations.length && !writeSources) {
+        hydrateDocuments(docs)
+        return
       }
       const beforeWrite = await documentValidity([...docs.keys()])
       if ([...beforeWrite.values()].some(state => state !== 'exists')) {
@@ -709,9 +757,8 @@ export function avWorkspace(plugin: string) {
         throw new Error('原生任务或依赖在同步期间发生变化；已保留修改，请刷新后重试。')
       }
       await transaction(operations)
-      schema = nextSchema
-      if (operations.length) current = readWorkspace(schema, await snapshot(schema), {})
-      hydrateDocuments(docs, statuses)
+      if (operations.length) current = await verifiedSnapshot(operations)
+      hydrateDocuments(docs)
       for (const tree of workspace.trees) for (const doc of tree.missingDocuments ?? []) {
         doc.status = statuses.get(doc.id) ?? doc.status
       }
@@ -726,7 +773,10 @@ export function avWorkspace(plugin: string) {
       if (!task) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
       await transaction([updateCell(schema.tasks, task, schema.tasks.status, selectCell(statusOptions[status]))])
       const checked = readWorkspace(schema, await snapshot(schema), {})
-      if (checked.statuses.get(id) !== status) throw new Error('任务状态写入未能确认，请刷新后重试。')
+      if (businessFingerprint(schema, latest, task.id) !== businessFingerprint(schema, checked, task.id)) {
+        throw new Error('写入状态期间其他原生数据发生变化，状态可能已保存，请刷新核对。')
+      }
+      if (checked.tasks.get(id)?.id !== task.id || checked.statuses.get(id) !== status) throw new Error('任务状态写入未能确认，请刷新后重试。')
       current = checked
     },
     async setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
@@ -740,7 +790,15 @@ export function avWorkspace(plugin: string) {
       if (!row || !schema.taskFields) throw new Error('任务在原生数据库中尚未就绪，请刷新后重试。')
       const before = readTaskAttributes(row, schema.taskFields)[field]
       if (JSON.stringify(before) === JSON.stringify(value)) return
-      await transaction([updateCell(schema.tasks, row, schema.taskFields[field], attributeCell(field, value))])
+      const cell = attributeCell(field, value)
+      await transaction([updateCell(schema.tasks, row, schema.taskFields[field], cell)])
+      const checked = readWorkspace(schema, await snapshot(schema), {})
+      const updated = checked.tasks.get(id)
+      if (!updated || updated.id !== row.id ||
+          JSON.stringify(readTaskAttributes(updated, schema.taskFields)[field]) !== JSON.stringify(readTaskAttributes({
+            id: row.id, cells: new Map([[schema.taskFields[field], cell]]),
+          }, schema.taskFields)[field])) throw new Error('原生属性写入未能确认，请刷新后核对。')
+      current = checked
     },
   }
 }

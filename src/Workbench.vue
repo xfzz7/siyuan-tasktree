@@ -2,7 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
-import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock } from './graph'
+import { DECISION } from './decision'
+import { useDecisionLayout } from './decision-view'
+import { archivedTaskIds } from './archive'
+import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock, isComplete } from './graph'
 import type { DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport } from './graph'
 import { createDocument, listNotebooks, readDocuments, searchDocuments } from './siyuan'
 import { nodeID } from './av'
@@ -17,6 +20,29 @@ const props = defineProps<{
 }>()
 const state = props.model.state
 const treeId = ref('')
+const decisionView = ref(false)
+const showArchived = ref(false)
+const layoutMenu = ref<HTMLDetailsElement>()
+const toolsMenu = ref<HTMLDetailsElement>()
+const expanded = ref<string[]>([])
+const emptyTree: TaskTree = { id: '', name: '', nodes: [], edges: [] }
+function chooseLayout(matrix: boolean) {
+  if (layoutMenu.value) layoutMenu.value.open = false
+  if (toolsMenu.value) toolsMenu.value.open = false
+  if (decisionView.value === matrix) return
+  if (selected.value && !tree.value?.nodes.some(node => node.docId === selected.value)) selectNode('')
+  expanded.value = []
+  selectedEdge.value = ''
+  decisionView.value = matrix
+}
+function chooseCluster(ids: string[]) {
+  selectNode('')
+  expanded.value = ids
+}
+function canvasCommand(task: () => void) {
+  if (toolsMenu.value) toolsMenu.value.open = false
+  task()
+}
 const selected = ref('')
 const selectedEdge = ref('')
 const treeMenu = ref<HTMLDetailsElement>()
@@ -26,6 +52,13 @@ const deletingTree = ref<{ id: string; name: string }>()
 const dependencyTarget = ref('')
 const dependencyKind = ref<DependencyKind>('soft')
 const notice = ref('')
+const success = ref('')
+let successTimer: ReturnType<typeof setTimeout> | undefined
+function showSuccess(text: string) {
+  success.value = text
+  clearTimeout(successTimer)
+  successTimer = setTimeout(() => { success.value = '' }, 3000)
+}
 const dismissedError = ref(false)
 watch(() => state.error, () => { dismissedError.value = false })
 const visibleError = computed(() => dismissedError.value ? '' : state.error)
@@ -45,25 +78,63 @@ const notebooks = ref<Awaited<ReturnType<typeof listNotebooks>>>([])
 const creating = ref(false)
 const createdDoc = ref('')
 const tree = computed(() => state.workspace.trees.find(item => item.id === treeId.value))
-const member = computed(() => tree.value?.nodes.find(node => node.docId === selected.value))
+const matrix = useDecisionLayout(() => tree.value, () => state.workspace.trees, () => state.documents, () => selected.value)
+const { scope, mode: matrixMode, filter: matrixFilter, lines: matrixLines, showDone, showArchive, cardData } = matrix
+const allScope = computed(() => decisionView.value && (scope.value === 'all' || !tree.value))
+const hiddenBlocked = computed(() => matrixFilter.value === 'executable' &&
+  matrix.projection.value.tasks.some(task => matrix.projection.value.execution[task.id]?.global.status === 'blocked'))
+const matrixError = computed(() => decisionView.value ? matrix.scoring.value.error : '')
+const ownScore = computed(() => decisionView.value ? matrix.own.value.get(selected.value) : undefined)
+const recommendation = computed(() => decisionView.value && matrixMode.value === 'action' ? matrix.scoring.value.decisions?.get(selected.value) : undefined)
+const memberTree = computed(() => {
+  if (!allScope.value || tree.value?.nodes.some(node => node.docId === selected.value)) return tree.value
+  return state.workspace.trees.find(item => item.nodes.some(node => node.docId === selected.value))
+})
+const member = computed(() => memberTree.value?.nodes.find(node => node.docId === selected.value))
+watch(() => decisionView.value ? cardData.value.groups : undefined, groups => {
+  if (!groups) return
+  const visible = new Set(groups.flatMap(group => group.ids))
+  if (expanded.value.length) expanded.value = groups.find(group => group.ids.includes(expanded.value[0]))?.ids ?? []
+  // Keep a completed task's details briefly usable so it can be archived
+  // even when the current filter no longer plots its card.
+  if (selected.value && !visible.has(selected.value) && !isComplete(state.documents[selected.value]?.status)) selectNode('')
+})
 const doc = computed(() => {
   const value = member.value && state.documents[member.value.docId]
   return value && !value.missing ? value : undefined
 })
 const edge = computed(() => tree.value?.edges.find(item => edgeId(item) === selectedEdge.value))
-const pending = computed(() => tree.value && member.value
-  ? dependenciesFor(tree.value, member.value.docId, state.documents)
+const aggregates = computed(() => aggregateTasks(state.documents, state.workspace.trees))
+const pending = computed(() => memberTree.value && member.value
+  ? dependenciesFor(memberTree.value, member.value.docId, state.documents, aggregates.value)
   : { hard: [], soft: [] })
-const aggregates = computed(() => aggregateTasks(state.documents))
 const progress = computed(() => aggregates.value[selected.value])
+const archived = computed(() => tree.value ? archivedTaskIds(tree.value, id =>
+  state.documents[id]?.missing ? undefined : state.documents[id]?.status) : new Set<string>())
+const selectedArchived = computed(() => doc.value?.status === 'archived')
+watch([showArchived, archived], ([visible, hidden]) => {
+  if (!visible && hidden.has(selected.value)) selectNode('')
+  if (!visible && edge.value && (hidden.has(edge.value.source) || hidden.has(edge.value.target))) selectEdge('')
+})
 const deadlocked = computed(() => !!tree.value && hasExecutionDeadlock(tree.value))
-const incoming = computed(() => tree.value?.edges.filter(item => item.target === selected.value) ?? [])
-const outgoing = computed(() => tree.value?.edges.filter(item => item.source === selected.value) ?? [])
+const incoming = computed(() => memberTree.value?.edges.filter(item => item.target === selected.value) ?? [])
+const outgoing = computed(() => memberTree.value?.edges.filter(item => item.source === selected.value) ?? [])
 const memberships = computed(() => state.workspace.trees.filter(t => t.nodes.some(n => n.docId === selected.value)))
-const execution = computed(() => executionByTree(state.workspace.trees, state.documents)[selected.value])
-const completed = computed(() => tree.value?.nodes.filter(node => state.documents[node.docId]?.status === 'done').length ?? 0)
-const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成' }
-const statuses: TaskStatus[] = ['todo', 'doing', 'done']
+const executionMap = computed(() => decisionView.value ? matrix.projection.value.execution
+  : executionByTree(state.workspace.trees, state.documents, aggregates.value))
+const execution = computed(() => executionMap.value[selected.value])
+function timeLeft(id: string) {
+  const deadline = matrix.values.value?.get(id)?.deadline
+  if (cardData.value.archived.has(id) || aggregates.value[id]?.status === 'done') return '已完成'
+  if (deadline === undefined) return '无截止'
+  const diff = deadline - matrix.now.value
+  const hours = Math.abs(diff) / 3600000
+  const span = hours < 1 ? '不足 1 小时' : hours < 72 ? `${Math.floor(hours)} 小时` : `${Math.floor(hours / 24)} 天`
+  return (diff < 0 ? '逾期 ' : '剩余 ') + span
+}
+const completed = computed(() => tree.value?.nodes.filter(node => isComplete(state.documents[node.docId]?.status)).length ?? 0)
+const statusLabels: Record<TaskStatus, string> = { todo: '未开始', doing: '进行中', done: '已完成', archived: '已归档' }
+const statuses = ['todo', 'doing', 'done'] as const
 const kindLabel = (kind: DependencyKind) => kind === 'hard' ? '硬依赖' : '软依赖'
 const titleOf = (id: string) => state.documents[id]?.title ?? tree.value?.nodes.find(node => node.docId === id)?.title ?? id
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -72,10 +143,14 @@ let lastSelection = 0
 
 function selectTree(id: string) {
   if (treeMenu.value) treeMenu.value.open = false
-  if (treeId.value === id) return
+  const wasGlobal = allScope.value
+  if (decisionView.value) scope.value = 'tree'
+  if (treeId.value === id) { if (wasGlobal) selectNode(''); return }
   treeId.value = id
+  showArchived.value = false
   selectNode('')
   notice.value = ''
+  success.value = ''
 }
 async function startRename(item: TaskTree) {
   editingTree.value = item.id
@@ -95,6 +170,7 @@ function finishRename() {
 function selectNode(id: string) {
   selected.value = id
   selectedEdge.value = ''
+  expanded.value = []
 }
 function clearFocusOnEscape(event: KeyboardEvent) {
   if (mode.value || editingTree.value) return
@@ -104,7 +180,13 @@ function clearFocusOnEscape(event: KeyboardEvent) {
     treeMenu.value.open = false
     return
   }
-  if (!selected.value && !selectedEdge.value) return
+  for (const menu of [layoutMenu.value, toolsMenu.value]) if (menu?.open) {
+    menu.open = false
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
+  if (!selected.value && !selectedEdge.value && !expanded.value.length) return
   event.preventDefault()
   event.stopPropagation()
   selectNode('')
@@ -132,7 +214,7 @@ watch(() => [treeId.value, tree.value?.nodes.length ?? 0] as const, async ([id, 
   try {
     if (await props.model.initializeView(id)) {
       await nextTick()
-      if (treeId.value === id) await canvas.value?.fit()
+      if (treeId.value === id && !decisionView.value) await canvas.value?.fit()
     }
   } catch (error) { notice.value = message(error) }
 }, { flush: 'post', immediate: true })
@@ -167,6 +249,9 @@ watch([search, mode, creating], ([term, active, create]) => {
 }, { immediate: true })
 
 function closeMenuOnOutsidePointer(event: PointerEvent) {
+  if (event.target instanceof Node) for (const menu of [layoutMenu.value, toolsMenu.value]) {
+    if (menu?.open && !menu.contains(event.target)) menu.open = false
+  }
   if (treeMenu.value?.open && event.target instanceof Node && !treeMenu.value.contains(event.target)) {
     if (editingTree.value) finishRename()
     treeMenu.value.open = false
@@ -177,6 +262,7 @@ onBeforeUnmount(() => {
   props.model.clearViews()
   document.removeEventListener('pointerdown', closeMenuOnOutsidePointer)
   clearTimeout(searchTimer)
+  clearTimeout(successTimer)
   searchEpoch++
 })
 
@@ -198,8 +284,11 @@ async function run(action: () => Promise<unknown>, inDialog = false) {
   }
 }
 
+let pendingRemoval: (() => Promise<void>) | undefined
 async function openDialog(kind: typeof mode.value) {
   if (treeMenu.value) treeMenu.value.open = false
+  pendingRemoval = kind === 'delete-tree' ? props.model.prepareRemoval(deletingTree.value!.id)
+    : kind === 'remove-node' ? props.model.prepareRemoval(treeId.value, selected.value) : undefined
   mode.value = kind
   dialogError.value = ''
   if (kind !== 'pick') replacement.value = ''
@@ -214,6 +303,7 @@ async function openDialog(kind: typeof mode.value) {
 }
 
 function closeDialog() {
+  pendingRemoval = undefined
   requested.value = ''
   dialog.value?.close()
   mode.value = ''
@@ -272,11 +362,13 @@ function startCreate() {
 }
 
 function createAndAdd() {
+  const targetId = treeId.value
   void run(async () => {
+    if (state.workspace.readOnlyReason) throw new Error(state.workspace.readOnlyReason)
     if (!createdDoc.value) createdDoc.value = await createDocument(notebookId.value, name.value.trim())
     for (let attempt = 0; attempt < 14; attempt++) {
       if ((await readDocuments([createdDoc.value])).length) {
-        await addFromPicker(createdDoc.value)
+        await addFromPicker(createdDoc.value, targetId)
         return
       }
       await new Promise(resolve => setTimeout(resolve, 400))
@@ -312,10 +404,15 @@ function saveViewport(position: Viewport) {
 function layout() {
   const requestedTree = treeId.value
   void run(async () => {
-    await props.model.arrange(requestedTree)
+    await props.model.arrange(requestedTree, showArchived.value)
     await nextTick()
     if (treeId.value === requestedTree) await canvas.value?.fit(0.1)
   })
+}
+
+function openTaskList() {
+  const id = props.model.dashboardID()
+  if (id) props.openDocument(id)
 }
 
 function open(id: string) {
@@ -330,8 +427,26 @@ function dateText(timestamp: number | undefined, hasTime = false) {
   return hasTime ? `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}` : day
 }
 
-function updateStatus(status: TaskStatus) {
-  void run(() => props.model.changeStatus(treeId.value, selected.value, status))
+function updateStatus(status: Exclude<TaskStatus, 'archived'>) {
+  if (!memberTree.value || (decisionView.value && status !== 'todo' && execution.value?.global.status !== 'executable')) return
+  void run(() => props.model.changeStatus(memberTree.value!.id, selected.value, status, decisionView.value ? 'global' : 'tree'))
+}
+
+function toggleArchive() {
+  const requestedTree = treeId.value
+  const id = selected.value
+  const hide = !selectedArchived.value
+  const compact = hide && !decisionView.value && !showArchived.value && !!tree.value?.layout
+  void run(async () => {
+    await props.model.changeArchived(id, hide)
+    if (hide && !(decisionView.value ? showArchive.value : showArchived.value) && id === selected.value) selectNode('')
+    showSuccess(hide ? '已归档' : '已取消归档')
+    // If the current canvas was arranged automatically, close its gap now.
+    // Leave manually positioned cards where the user put them.
+    if (compact && requestedTree === treeId.value && !decisionView.value) {
+      await props.model.arrange(requestedTree)
+    }
+  })
 }
 
 function setEdgeKind(kind: DependencyKind) {
@@ -346,15 +461,9 @@ function deleteEdge() {
 
 function confirmRemoval() {
   void run(async () => {
-    if (mode.value === 'delete-tree') {
-      const id = deletingTree.value?.id
-      if (!id) throw new Error('请选择要删除的任务树。')
-      await props.model.edit(workspace => { workspace.trees = workspace.trees.filter(item => item.id !== id) })
-    } else {
-      const id = selected.value
-      await props.model.removeNode(treeId.value, id)
-      selectNode('')
-    }
+    if (!pendingRemoval) throw new Error('请重新选择要移除的任务或任务树。')
+    await pendingRemoval()
+    selectNode('')
     closeDialog()
   }, true)
 }
@@ -367,8 +476,9 @@ function confirmRemoval() {
       <details ref="treeMenu" class="tt-tree-menu">
         <summary class="tt-tree-trigger" aria-label="切换和管理任务树">
           <span class="tt-trigger-mark" aria-hidden="true">◇</span>
-          <span class="tt-trigger-copy"><strong>{{ tree?.name || '任务树' }}</strong>
-            <small v-if="tree">{{ completed }} / {{ tree.nodes.length }} 已完成</small>
+          <span class="tt-trigger-copy"><strong>{{ allScope ? '全部任务' : tree?.name || '任务树' }}</strong>
+            <small v-if="allScope">{{ state.workspace.trees.length }} 棵任务树</small>
+            <small v-else-if="tree">{{ completed }} / {{ tree.nodes.length }} 已完成</small>
             <small v-else>选择或创建任务树</small></span>
           <span class="tt-trigger-chevron" aria-hidden="true">⌄</span>
         </summary>
@@ -383,8 +493,8 @@ function confirmRemoval() {
                 <input v-model="editingName" aria-label="任务树名称" maxlength="100" @blur="finishRename" @keydown.esc.stop.prevent="editingTree = ''" />
               </form>
               <div v-else class="tt-tree-row">
-              <button class="tt-tree-link" :title="treeId === item.id ? '点击修改名称' : '切换任务树'"
-                :aria-current="treeId === item.id ? 'true' : undefined" @click="treeId === item.id ? startRename(item) : selectTree(item.id)">
+              <button class="tt-tree-link" :title="!allScope && treeId === item.id ? '点击修改名称' : '切换任务树'"
+                :aria-current="!allScope && treeId === item.id ? 'true' : undefined" @click="!allScope && treeId === item.id ? startRename(item) : selectTree(item.id)">
                 <span aria-hidden="true">◇</span><span class="tt-tree-name">{{ item.name }}</span><small>{{ item.nodes.length }}</small>
               </button>
               <button class="tt-tree-delete" :aria-label="`删除任务树 ${item.name}`" title="删除任务树"
@@ -394,23 +504,77 @@ function confirmRemoval() {
           </div>
           <div class="tt-menu-section">
             <button class="tt-menu-action" @click="model.refresh(); treeMenu && (treeMenu.open = false)">刷新文档</button>
-            <button v-if="state.ready" class="tt-menu-action" @click="openDocument(model.dashboardID()); treeMenu && (treeMenu.open = false)">打开原生数据库 ↗</button>
+            <button v-if="state.ready" class="tt-menu-action" @click="openTaskList(); treeMenu && (treeMenu.open = false)">打开原生数据库 ↗</button>
           </div>
         </div>
       </details>
-      <div v-if="visibleError || notice || tree?.hiddenEdgeCount || deadlocked || state.workspace.readOnlyReason" class="tt-notices">
+      <div class="tt-floating-tools" aria-label="画布工具">
+        <details ref="layoutMenu" class="tt-tool-popover">
+          <summary class="tt-tool-trigger" aria-label="切换画布布局">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><template v-if="decisionView"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M8 3v10M3 8h10"/></template><template v-else><path d="M8 6v2M4 10V8h8v2"/><rect x="6" y="2.5" width="4" height="3" rx="1"/><rect x="2.5" y="10" width="3" height="3" rx="1"/><rect x="10.5" y="10" width="3" height="3" rx="1"/></template></svg>
+            <span>{{ decisionView ? (matrixMode === 'raw' ? '四象限 · 原始' : '四象限') : '树形' }}</span><span class="tt-tool-chevron" aria-hidden="true">⌄</span>
+          </summary>
+          <div class="tt-tool-panel tt-layout-panel">
+            <div class="tt-tool-label">布局</div>
+            <button class="tt-menu-action" :aria-pressed="!decisionView" @click="chooseLayout(false)">树形<span v-if="!decisionView">✓</span></button>
+            <button class="tt-menu-action" :aria-pressed="decisionView" @click="chooseLayout(true)">四象限<span v-if="decisionView">✓</span></button>
+          </div>
+        </details>
+        <details ref="toolsMenu" class="tt-tool-popover">
+          <summary class="tt-tool-trigger tt-tool-more" aria-label="画布选项" title="画布选项">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h3m3 0h6M2 8h7m3 0h2M2 12h2m3 0h7"/><circle cx="6.5" cy="4" r="1.4"/><circle cx="10.5" cy="8" r="1.4"/><circle cx="5.5" cy="12" r="1.4"/></svg>
+          </summary>
+          <div class="tt-tool-panel">
+            <template v-if="decisionView">
+              <div class="tt-tool-row"><span>范围</span><div class="tt-option-group" role="group" aria-label="任务范围">
+                <button :disabled="!tree" :aria-pressed="!!tree && scope === 'tree'" @click="scope = 'tree'; selectNode('')">当前树</button>
+                <button :aria-pressed="allScope" @click="scope = 'all'; selectNode('')">全部任务</button>
+              </div></div>
+              <div class="tt-tool-row"><span>坐标</span><div class="tt-option-group" role="group" aria-label="坐标依据">
+                <button :aria-pressed="matrixMode === 'action'" @click="matrixMode = 'action'">建议</button>
+                <button :aria-pressed="matrixMode === 'raw'" @click="matrixMode = 'raw'">原始</button>
+              </div></div>
+              <div class="tt-tool-row"><span>任务</span><div class="tt-option-group" role="group" aria-label="未完成任务">
+                <button :aria-pressed="matrixFilter === 'executable'" @click="matrixFilter = 'executable'">可执行</button>
+                <button :aria-pressed="matrixFilter === 'unfinished'" @click="matrixFilter = 'unfinished'">含阻塞</button>
+              </div></div>
+              <div class="tt-tool-row"><span>依赖线</span><div class="tt-option-group" role="group" aria-label="依赖线">
+                <button :aria-pressed="matrixLines === 'hidden'" @click="matrixLines = 'hidden'">无</button>
+                <button :aria-pressed="matrixLines === 'selected'" @click="matrixLines = 'selected'">选中</button>
+                <button :aria-pressed="matrixLines === 'all'" @click="matrixLines = 'all'">全部</button>
+              </div></div>
+              <div class="tt-menu-section">
+                <button class="tt-menu-action" :aria-pressed="showDone" @click="showDone = !showDone">显示已完成<span v-if="showDone">✓</span></button>
+                <button class="tt-menu-action" :aria-pressed="showArchive" @click="showArchive = !showArchive">显示已归档<span v-if="showArchive">✓</span></button>
+              </div>
+            </template>
+            <template v-else>
+              <div class="tt-tool-label">整理画布</div>
+              <button class="tt-menu-action" :disabled="!tree?.nodes.length || busy" @click="canvasCommand(layout)">自动排列</button>
+              <button class="tt-menu-action" :disabled="!tree?.nodes.length || busy" @click="canvasCommand(() => model.setAllCollapsed(treeId, false))">全部展开</button>
+              <button class="tt-menu-action" :disabled="!tree?.nodes.length || busy" @click="canvasCommand(() => model.setAllCollapsed(treeId, true))">全部折叠</button>
+              <div v-if="archived.size" class="tt-menu-section"><button class="tt-menu-action" :aria-pressed="showArchived" @click="canvasCommand(() => { showArchived = !showArchived })">显示已归档（{{ archived.size }}）<span v-if="showArchived">✓</span></button></div>
+            </template>
+          </div>
+        </details>
+      </div>
+      <div v-if="visibleError || notice || success || (!decisionView && (tree?.hiddenEdgeCount || deadlocked)) || state.workspace.readOnlyReason || matrixError" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
+        <p v-if="success" class="tt-confirmation" role="status"><span aria-hidden="true">✓</span>{{ success }}</p>
         <p v-if="state.workspace.readOnlyReason" class="tt-alert" role="status">{{ state.workspace.readOnlyReason }}</p>
-        <p v-if="tree?.hiddenEdgeCount" class="tt-alert" role="status">
-          {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
+        <p v-if="!decisionView && tree?.hiddenEdgeCount" class="tt-alert" role="status">
+          {{ tree.hiddenEdgeCount }} 条手动依赖因循环隐藏，硬约束仍生效。
         </p>
-        <p v-if="deadlocked" class="tt-alert" role="status">
-          现有硬依赖与任务组成关系形成执行死锁。依赖数据已保留，请检查并调整依赖或文档层级。
+        <p v-if="!decisionView && deadlocked" class="tt-alert" role="status">
+          硬依赖存在执行死锁，请检查连线和父子关系。
         </p>
+        <div v-if="matrixError" class="tt-alert" role="alert">
+          <span>{{ matrixError }}</span><button v-if="matrixMode === 'action'" class="tt-btn" @click="matrixMode = 'raw'">看原始坐标</button>
+        </div>
       </div>
-      <div v-if="!tree" class="tt-empty">
+      <div v-if="!tree && !decisionView" class="tt-empty">
         <span aria-hidden="true" class="tt-empty-icon">◇</span>
         <h1>{{ state.ready ? '创建第一张任务树' : '任务树' }}</h1>
         <p v-if="state.ready">选择思源文档作为节点，在画布上连接前置任务。</p>
@@ -420,67 +584,89 @@ function confirmRemoval() {
         <button v-if="state.error.includes('未找到 TaskTree 工作空间')" class="tt-btn tt-primary" @click="model.initializeNewWorkspace()">确认已完成同步，初始化新工作空间</button>
       </div>
       <template v-else>
-        <div class="tt-body">
+        <div class="tt-body" :data-layout="decisionView ? 'matrix' : 'tree'">
           <div class="tt-graph">
-            <div class="tt-canvas-actions">
-              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, true)">全部折叠</button>
-              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="model.setAllCollapsed(tree.id, false)">全部展开</button>
-              <button class="tt-btn" :disabled="!tree.nodes.length || busy" @click="layout">重新布局</button>
-            </div>
-            <div v-if="member" class="tt-focus-chip">
-              <span>焦点</span>
-              <strong :title="titleOf(member.docId)" aria-live="polite">{{ titleOf(member.docId) }}</strong>
-              <button class="tt-btn tt-icon-btn" aria-label="退出焦点" title="退出焦点（Esc）" @click="selectNode('')">×</button>
-            </div>
-            <TaskCanvas :key="tree.id" ref="canvas" :tree="tree" :documents="state.documents"
-              :selected="selected" :selected-edge="selectedEdge" :mobile="mobile"
-              @select="selectNode" @select-edge="selectEdge" @open="open" @connect="connect"
+            <TaskCanvas ref="canvas" :tree="tree ?? emptyTree" :documents="state.documents" :aggregates="aggregates"
+              :matrix="decisionView ? cardData : undefined" :matrix-key="allScope ? 'all' : treeId"
+              :selected="selected" :selected-edge="selectedEdge" :mobile="mobile" :archived="archived" :show-archived="showArchived"
+              @select="selectNode" @cluster="chooseCluster" @select-edge="selectEdge" @open="open" @connect="connect"
               @move="move" @move-many="moveMany" @collapse="collapse" @viewport="saveViewport" />
-            <div class="tt-empty tt-graph-empty" v-if="!tree.nodes.length">
+            <div class="tt-empty tt-graph-empty" v-if="!decisionView && tree && !tree.nodes.length">
               <span aria-hidden="true" class="tt-empty-icon">◇</span>
               <h2>添加第一个任务</h2>
               <p>在思源文档树中右键文档，选择「加入任务树」。</p>
             </div>
-            <span v-else class="tt-legend">容器表示组成 · 从节点右侧连接到后续节点左侧建立依赖 · 双击打开文档</span>
+            <div v-else-if="!decisionView && tree && !showArchived && archived.size === tree.nodes.length" class="tt-empty tt-graph-empty">
+              <h2>这棵树的任务已全部归档</h2>
+              <button class="tt-btn" @click="showArchived = true">显示已归档</button>
+            </div>
+            <div v-else-if="decisionView && !cardData.groups.length && (!matrixError || matrixMode === 'raw')" class="tt-matrix-empty">
+              {{ state.workspace.trees.length ? '没有符合条件的任务' : '还没有任务' }}
+              <button v-if="hiddenBlocked" class="tt-btn" @click="matrixFilter = 'unfinished'">查看阻塞任务</button>
+              <button v-else-if="!showDone && matrix.projection.value.tasks.some(t => t.finished && !cardData.archived.has(t.id))" class="tt-btn" @click="showDone = true">显示已完成</button>
+              <button v-else-if="!showArchive && cardData.archived.size" class="tt-btn" @click="showArchive = true">显示已归档</button>
+            </div>
           </div>
-          <aside class="tt-detail" v-if="member || edge" aria-label="任务与依赖详情">
+          <aside class="tt-detail" v-if="member || edge || expanded.length" aria-label="任务与依赖详情">
             <button class="tt-btn tt-icon-btn tt-close" aria-label="关闭详情" @click="selectNode('')">×</button>
-            <template v-if="member">
-              <div class="tt-caption">{{ member.automatic ? '子任务详情' : '任务详情' }}</div>
+            <template v-if="expanded.length">
+              <h2>{{ expanded.length }} 个相邻任务</h2>
+              <button v-for="id in expanded" :key="id" class="tt-relation" @click="selectNode(id)">
+                <span>{{ titleOf(id) }}<br><small>{{ timeLeft(id) }} · 重要性 {{ matrix.values.value?.get(id)?.importance?.toFixed(1) ?? '未知' }}</small></span>
+                <small>{{ executionMap[id]?.global.status === 'blocked' ? '被阻塞' : statusLabels[cardData.archived.has(id) ? 'archived' : aggregates[id]?.status ?? 'todo'] }}</small>
+              </button>
+            </template>
+            <template v-else-if="member">
               <h2>{{ titleOf(member.docId) }}</h2>
               <p class="tt-path" v-if="doc">{{ doc.path }}</p>
-              <button v-if="doc" class="tt-btn" @click="open(member.docId)">打开思源文档 ↗</button>
+              <button v-if="doc" class="tt-link" @click="open(member.docId)">打开文档 ↗</button>
               <template v-if="doc">
-                <p v-if="progress?.composite" class="tt-hint">聚合进度：{{ progress.done }}/{{ progress.total }} 个原子任务已完成（{{ Math.round(progress.percent) }}%）。状态由子任务计算。</p>
-                <h3>任务状态</h3>
-                <p v-if="progress?.composite" class="tt-hint">{{ statusLabels[progress.status] }}</p>
+                <p v-if="progress?.composite" class="tt-hint">聚合进度：{{ progress.done }}/{{ progress.total }} 项完成 · {{ Math.round(progress.percent) }}%</p>
+                <section v-if="decisionView && ownScore" class="tt-score">
+                  <div><small>重要性</small><strong>{{ (matrixMode === 'raw' ? ownScore.base : recommendation?.importance)?.toFixed(2) ?? '—' }}</strong></div>
+                  <div><small :class="{ 'tt-danger': cardData.overdue.has(selected) }">{{ recommendation?.deadlineSource ? '下游截止' : '自身截止' }} · {{ timeLeft(selected) }}</small><strong>{{ dateText(matrixMode === 'raw' ? ownScore.ownDeadline : recommendation?.deadline, true) || '未设置' }}</strong></div>
+                  <details v-if="recommendation && (recommendation.importanceSource || recommendation.deadlineSource || recommendation.reachBonus)">
+                    <summary>为什么在这里</summary>
+                    <p>自身重要性 {{ ownScore.base ?? '未设置' }} · 自身截止 {{ dateText(ownScore.ownDeadline, true) || '未设置' }}</p>
+                    <p v-if="recommendation.weight">最高档 {{ recommendation.highest }} + 影响加分 {{ recommendation.reachBonus.toFixed(2) }}。已评级的硬后续共 {{ recommendation.downstreamCount }} 项，去重权重 {{ recommendation.weight }}。</p>
+                    <p v-if="recommendation.weight">按原始高 / 中 / 低分别计 {{ DECISION.weights.高 }} / {{ DECISION.weights.中 }} / {{ DECISION.weights.低 }}，权重达到 {{ DECISION.K }} 时获得一半档内加分。</p>
+                    <p v-if="recommendation.deadlineSource">取最早的下游截止，未扣除执行耗时。</p>
+                    <button v-if="recommendation.importanceSource" class="tt-link" @click="open(recommendation.importanceSource)">重要性来源：{{ titleOf(recommendation.importanceSource) }} ↗</button>
+                    <button v-if="recommendation.deadlineSource" class="tt-link" @click="open(recommendation.deadlineSource)">截止来源：{{ titleOf(recommendation.deadlineSource) }} ↗</button>
+                  </details>
+                </section>
+                <h3>状态</h3>
+                <p v-if="selectedArchived || progress?.composite" class="tt-hint">{{ statusLabels[selectedArchived ? 'archived' : progress!.status] }}</p>
                 <div v-else class="tt-states">
                   <button v-for="status in statuses" :key="status" class="tt-btn" :aria-pressed="doc.status === status"
-                    :disabled="busy || doc.status === status || (status !== 'todo' && !!pending.hard.length)"
+                    :disabled="busy || !!state.workspace.readOnlyReason || doc.status === status || (status !== 'todo' && (decisionView ? execution?.global.status !== 'executable' : !!pending.hard.length))"
                     @click="updateStatus(status)">{{ statusLabels[status] }}</button>
                 </div>
-                <p class="tt-hint" v-if="pending.hard.length">存在未完成的硬依赖<span v-if="doc.status !== 'todo'">，当前执行状态与依赖约束冲突</span>。</p>
-                <p class="tt-hint" v-else-if="pending.soft.length">有尚未完成的软依赖，仍可推进任务。</p>
-                <h3>任务属性</h3>
-                <p v-if="doc.attributes?.importance" class="tt-hint">重要性：{{ doc.attributes.importance }}</p>
+                <div v-if="progress?.status === 'done' || selectedArchived" class="tt-archive-actions">
+                  <span v-if="selectedArchived" class="tt-hint">在所有任务树中隐藏</span>
+                  <button class="tt-btn" :disabled="busy || !!state.workspace.readOnlyReason" @click="toggleArchive">{{ selectedArchived ? '取消归档' : '归档' }}</button>
+                </div>
+                <p class="tt-hint" v-if="!decisionView && pending.hard.length">存在未完成的硬依赖<span v-if="doc.status !== 'todo'">，当前执行状态与依赖约束冲突</span>。</p>
+                <p class="tt-hint" v-else-if="!decisionView && pending.soft.length">有尚未完成的软依赖，仍可推进任务。</p>
+                <h3 v-if="!decisionView">属性</h3>
+                <p v-if="!decisionView && doc.attributes?.importance" class="tt-hint">重要性：{{ doc.attributes.importance }}</p>
                 <p v-if="doc.attributes?.scheduled" class="tt-hint">计划：{{ dateText(doc.attributes.scheduled.timestamp, doc.attributes.scheduled.hasTime) }}<template v-if="doc.attributes.scheduled.end !== undefined"> 至 {{ dateText(doc.attributes.scheduled.end, doc.attributes.scheduled.hasTime) }}</template></p>
-                <p v-if="doc.attributes?.due" class="tt-hint">截止：{{ dateText(doc.attributes.due.timestamp, doc.attributes.due.hasTime) }}</p>
+                <p v-if="!decisionView && doc.attributes?.due" class="tt-hint">截止：{{ dateText(doc.attributes.due.timestamp, doc.attributes.due.hasTime) }}</p>
                 <p v-if="doc.attributes?.duration !== undefined" class="tt-hint">预计耗时：{{ doc.attributes.duration >= 60 && doc.attributes.duration % 60 === 0 ? `${doc.attributes.duration / 60} 小时` : `${doc.attributes.duration} 分钟` }}</p>
-                <button class="tt-btn" @click="openDocument(model.dashboardID())">在任务清单中编辑 ↗</button>
-                <p class="tt-hint">全局：{{ execution?.global.status === 'blocked' ? '被阻塞' : execution?.global.status === 'executable' ? '可执行' : '不适用' }}</p>
+                <button class="tt-link tt-native-link" @click="openTaskList">原生任务清单 ↗</button>
+                <p v-if="execution?.global.status === 'blocked'" class="tt-hint">被阻塞</p>
                 <p v-for="blocker in execution?.global.blockers" :key="blocker.treeId + blocker.taskId" class="tt-hint">{{ blocker.treeName }}：{{ blocker.taskTitle }}</p>
               </template>
               <template v-else>
                 <p class="tt-hint">文档可能已删除，或笔记本暂未打开。可刷新文档，或替换节点并保留连线。</p>
                 <button class="tt-btn" @click="openPicker(member.docId)">替换文档</button>
               </template>
-              <h3>前置任务</h3>
-              <p v-if="!incoming.length" class="tt-hint">无</p>
-              <button v-for="item in incoming" :key="edgeId(item)" class="tt-relation" @click="selectEdge(edgeId(item))">
+              <h3 v-if="incoming.length">前置</h3>
+              <button v-for="item in incoming" :key="edgeId(item)" class="tt-relation" @click="decisionView ? open(item.source === selected ? item.target : item.source) : selectEdge(edgeId(item))">
                 <span>{{ titleOf(item.source) }}</span><small>{{ kindLabel(item.kind) }}</small>
               </button>
-              <template v-if="tree.nodes.length > 1">
-                <h3>添加后续任务</h3>
+              <details class="tt-inline-editor" v-if="!decisionView && tree && tree.nodes.length > 1">
+                <summary>添加后续依赖</summary>
                 <label class="tt-field">后续任务
                   <select v-model="dependencyTarget">
                     <option value="">选择任务</option>
@@ -489,16 +675,15 @@ function confirmRemoval() {
                 </label>
                 <label class="tt-field">依赖类型<select v-model="dependencyKind"><option value="soft">软依赖</option><option value="hard">硬依赖</option></select></label>
                 <button class="tt-btn" :disabled="!dependencyTarget || busy" @click="connect({ source: member.docId, target: dependencyTarget, sourceHandle: null, targetHandle: null }, dependencyKind); dependencyTarget = ''">添加依赖</button>
-              </template>
-              <h3>后续任务</h3>
-              <p v-if="!outgoing.length" class="tt-hint">无</p>
-              <button v-for="item in outgoing" :key="edgeId(item)" class="tt-relation" @click="selectEdge(edgeId(item))">
+              </details>
+              <h3 v-if="outgoing.length">后续</h3>
+              <button v-for="item in outgoing" :key="edgeId(item)" class="tt-relation" @click="decisionView ? open(item.source === selected ? item.target : item.source) : selectEdge(edgeId(item))">
                 <span>{{ titleOf(item.target) }}</span><small>{{ kindLabel(item.kind) }}</small>
               </button>
-              <h3>所属任务树</h3>
-              <button v-for="item in memberships" :key="item.id" class="tt-relation"
+              <h3 v-if="memberships.length > 1 || allScope">所属任务树</h3>
+              <button v-for="item in (memberships.length > 1 || allScope ? memberships : [])" :key="item.id" class="tt-relation"
                 @click="selectMembership(item.id)">{{ item.name }}</button>
-              <button class="tt-btn tt-danger tt-remove" @click="openDialog('remove-node')">从这张树移除</button>
+              <button v-if="!decisionView" class="tt-btn tt-danger tt-remove" @click="openDialog('remove-node')">从这张树移除</button>
             </template>
             <template v-else-if="edge">
               <div class="tt-caption">{{ edge.hierarchy ? '旧版父子依赖覆盖' : '依赖详情' }}</div>
@@ -566,7 +751,7 @@ function confirmRemoval() {
       <template v-else-if="mode === 'remove-node' || mode === 'delete-tree'">
         <p>{{ mode === 'delete-tree' ? `将删除「${deletingTree?.name ?? ''}」及其连线。` :
           '从当前树移除此任务及其自动加入的子任务。单独加入这棵树的子任务会保留。' }}</p>
-        <p>退出最后一棵任务树的任务会从任务总库删除，思源文档会保留。</p>
+        <p>退出最后一棵树会删除总库中的任务记录（含状态等字段），不会删除思源文档。自动子任务重新纳入时会使用默认状态。</p>
         <button class="tt-btn tt-danger" :disabled="busy" @click="confirmRemoval">确认{{ mode === 'delete-tree' ? '删除' : '移除' }}</button>
       </template>
     </dialog>

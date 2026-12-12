@@ -18,3 +18,25 @@ test('a flushed but incomplete index never proves a missing document was deleted
   }
   assert.deepEqual(Object.fromEntries(await documentValidity(['present', 'missing'])), { present: 'exists', missing: 'unknown' })
 })
+
+test('readDocuments recovers SQL-capped batches, refusing unexpected rows', async t => {
+  const { readDocuments } = await import(pathToFileURL(join(dir, 'siyuan.mjs')).href)
+  const previous = globalThis.fetch
+  t.after(() => { globalThis.fetch = previous })
+  const pages = [['a'], ['b'], [], ['a'], ['a']]
+  globalThis.fetch = async () => Response.json({ code: 0, data: pages.shift()!.map(id => ({id, path:'/'+id+'.sy'})) })
+  assert.deepEqual((await readDocuments(['a','b','c'])).map((doc: { id: string }) => doc.id), ['a','b'])
+  await assert.rejects(readDocuments(['a','b']), /重复/)
+})
+
+test('a stuck descendant cursor fails closed rather than spinning forever', async t => {
+  const { readTreeDocuments } = await import(pathToFileURL(join(dir, 'siyuan.mjs')).href)
+  const previous = globalThis.fetch
+  t.after(() => { globalThis.fetch = previous })
+  let count = 0
+  globalThis.fetch = async () => {
+    if (++count > 3) throw Error('cursor was not checked')
+    return Response.json({ code: 0, data: [{ id:'a', path:'/a.sy', box:'book' }] })
+  }
+  await assert.rejects(readTreeDocuments(['a']), /分页/)
+})

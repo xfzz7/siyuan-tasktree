@@ -12,6 +12,7 @@ export const statusOptions = {
   todo: { name: '待办', color: '1' },
   doing: { name: '进行中', color: '3' },
   done: { name: '已完成', color: '4' },
+  archived: { name: '已归档', color: '7' },
 }
 export const kindOptions = { soft: { name: '软依赖', color: '2' }, hard: { name: '硬依赖', color: '6' } }
 export const sourceOptions = {
@@ -28,7 +29,6 @@ interface Schema {
   legacyTreesMigrated?: true
   edgeDocuments?: { source: string; target: string }
   recovering?: boolean
-  excluded?: Record<string, string[]>
   taskFields?: TaskFields
   defaultViews?: Record<'board' | 'list' | 'calendar', { id: string; done: boolean; created?: boolean }>
   tasks: DatabaseRef & { document: string; status: string; explicit: string; effective: string }
@@ -48,7 +48,7 @@ export const taskFieldSpecs = {
   blockers: { name: '阻塞原因（TaskTree）', type: 'text' },
   urgency: { name: '紧迫性（TaskTree）', type: 'select', options: [{ name: '逾期', color: '6' }, { name: '紧急', color: '5' }, { name: '临近', color: '3' }, { name: '暂不紧急', color: '1' }] },
   composite: { name: '包含子任务（TaskTree）', type: 'checkbox' },
-  board: { name: '执行状态（TaskTree）', type: 'select', options: [{ name: '被阻塞', color: '6' }, { name: '可开始', color: '4' }, { name: '进行中', color: '3' }, { name: '已完成', color: '1' }] },
+  board: { name: '执行状态（TaskTree）', type: 'select', options: [{ name: '被阻塞', color: '6' }, { name: '可开始', color: '4' }, { name: '进行中', color: '3' }, { name: '已完成', color: '1' }, { name: '已归档', color: '7' }] },
 } as const
 
 function newSchema(docID: string): Schema {
@@ -76,10 +76,6 @@ export function parseSchema(docID: string, raw: string) {
     new Set(Object.values(schema.taskFields)).size !== Object.keys(schema.taskFields).length)) {
     throw new Error('TaskTree 任务属性字段配置无效。')
   }
-  if (schema.excluded !== undefined && (typeof schema.excluded !== 'object' || schema.excluded === null || Array.isArray(schema.excluded) ||
-    Object.entries(schema.excluded).some(([id, docs]) => !id || !Array.isArray(docs) || docs.some(doc => typeof doc !== 'string' || !idPattern.test(doc))))) {
-    throw new Error('TaskTree 排除规则配置无效。')
-  }
   if (schema.version !== 1 || schema.docID !== docID || typeof schema.ready !== 'boolean' ||
     (schema.recovering !== undefined && typeof schema.recovering !== 'boolean') ||
     (schema.nativeStorage !== undefined && schema.nativeStorage !== 1 && schema.nativeStorage !== 2) ||
@@ -89,13 +85,34 @@ export function parseSchema(docID: string, raw: string) {
       !idPattern.test((schema[key] as unknown as Record<string, string>)[field])))) {
     throw new Error('TaskTree 数据库配置无效。')
   }
+  // IDs of the same type can still name different business roles. In
+  // particular, explicit and computed memberships must never alias.
+  const addresses = fields.flatMap(role => Object.keys(shape[role]).map(key =>
+    (schema[role] as unknown as Record<string, string>)[key]))
+  addresses.push(...Object.values(schema.taskFields ?? {}), ...Object.values(schema.edgeDocuments ?? {}))
+  if (new Set(addresses).size !== addresses.length) throw new Error('TaskTree 数据库配置存在重复地址，已停止写入。')
+  const legacy = schema as Schema & { archived?: unknown; excluded?: unknown }
+  delete legacy.archived
+  delete legacy.excluded
   return schema
 }
 
-export async function readSchema(docID: string) {
+export async function readSchema(docID: string, removeLegacyExclusions = false) {
   const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: docID })
   if (!attrs?.[schemaAttr]) throw new Error('TaskTree 数据库配置缺失。请检查数据库文档是否已打开或恢复。')
-  return parseSchema(docID, attrs[schemaAttr])
+  const raw = attrs[schemaAttr]
+  const schema = parseSchema(docID, raw)
+  if (removeLegacyExclusions) {
+    const stored = JSON.parse(raw)
+    if (Object.hasOwn(stored, 'excluded')) {
+      // Only remove the obsolete key; keep unrelated and newer settings as-is.
+      const beforeWrite = await request<Record<string, string>>('attr/getBlockAttrs', { id: docID })
+      if (beforeWrite?.[schemaAttr] !== raw) throw new Error('TaskTree 配置在刷新期间发生变化，请重试。')
+      delete stored.excluded
+      await request('attr/setBlockAttrs', { id: docID, attrs: { [schemaAttr]: JSON.stringify(stored) } })
+    }
+  }
+  return schema
 }
 
 // Older installations did not save a full backup. Identify orphaned AV files

@@ -1,4 +1,4 @@
-import { accessSync, copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -6,6 +6,8 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const dist = fileURLToPath(new URL('../dist/', import.meta.url))
 const assets = ['plugin.json', 'README.md', 'icon.png', 'preview.jpg']
 if (existsSync(root + 'LICENSE')) assets.push('LICENSE')
+mkdirSync(dist + 'docs', { recursive: true })
+assets.push('docs/v1.2-decision-matrix.md')
 for (const file of assets) copyFileSync(root + file, dist + file)
 copyFileSync(root + 'node_modules/elkjs/LICENSE.md', dist + 'LICENSE-elkjs.md')
 const licenses = [

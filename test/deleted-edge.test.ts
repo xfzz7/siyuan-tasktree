@@ -49,3 +49,44 @@ test('missing or unknown dependency type cannot silently become soft', () => {
     assert.equal(state.workspace.trees[0].unresolvedHard[0].target, docB)
   }
 })
+
+test('unrelated edit never deletes a former automatic member based on stale effective cells', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = fixture([rowA], [rowB], docA)
+  data.tasks.keyValues[1].values.pop()
+  data.tasks.keyValues.push(field('effective','relation',[cell(rowB,{relation:{blockIDs:[treeID]}})]))
+  const before = readWorkspace(schema, data, {})
+  const draft = structuredClone(before.workspace)
+  draft.trees[0].name = 'Rename'
+  const index = new Map(docs.map(doc => [doc.id, doc]))
+  const removals = () => planUpdates(schema, before, draft, index, true, false).operations
+    .filter((op: { action: string }) => op.action === 'removeAttrViewBlock')
+  assert.deepEqual(removals(), [])
+  // A real explicit removal must still retire the row and its resolved edge.
+  index.set(docB, { ...docs[1], ancestors:[docA] } as typeof docs[number])
+  draft.trees[0].excluded = [docB]
+  assert.deepEqual(removals().flatMap((op: { srcIDs: string[] }) => op.srcIDs).sort(), [rowB,edgeID].sort())
+})
+
+test('unknown status never silently becomes todo and gets overwritten by aggregate sync', () => {
+  const data = fixture([rowA],[rowB],docA)
+  data.tasks.keyValues.push(field('status','select',[cell(rowA,{mSelect:[{content:'待复核'}]})]))
+  assert.throws(() => readWorkspace(schema, data, {}), /状态/)
+})
+
+test('new parent of a completed child receives one final status write', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = fixture([rowA],[rowB],docA)
+  data.edges.keyValues.forEach(field => { field.values = [] })
+  data.tasks.keyValues[0].values.shift()
+  data.tasks.keyValues[1].values.shift()
+  data.tasks.keyValues.push(field('status','select',[cell(rowB,{mSelect:[{content:'已完成'}]})]))
+  const initial = readWorkspace(schema,data,{})
+  const draft = structuredClone(initial.workspace)
+  draft.trees[0].nodes.push({docId:docA,title:'A',x:10,y:20})
+  const index = new Map([[docA,docs[0]],[docB,{...docs[1], ancestors:[docA]}]])
+  const writes = planUpdates(schema,initial,draft,index,true,false).operations
+    .filter((op:{keyID:string}) => op.keyID === 'status')
+  assert.equal(writes.length,1)
+  assert.equal(writes[0].data.mSelect[0].content,'已完成')
+})

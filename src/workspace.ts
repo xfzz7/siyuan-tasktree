@@ -1,8 +1,11 @@
+import { removalContext } from './membership'
 import { reactive } from 'vue'
 import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
+import { executionByTree } from './execution'
 import { layoutGraph } from './layout'
+import { archivedTaskIds, withoutArchived } from './archive'
 import type { TaskAttributes } from './task-attributes'
 
 export interface Persistence {
@@ -21,6 +24,11 @@ export function createWorkspace(storage: Persistence) {
     ready: false,
     error: '',
   })
+  let disposed = false
+  const arrangements = new Map<string, symbol>()
+  function ensureActive() {
+    if (disposed) throw new Error('TaskTree 已停用。')
+  }
   let queue: Promise<unknown> = Promise.resolve()
   let refreshPending: Promise<void> | undefined
   let refreshAgain = false
@@ -43,7 +51,8 @@ export function createWorkspace(storage: Persistence) {
     return workspace
   }
 
-  function captureView(tree: TaskTree) {
+  function captureView(tree: TaskTree, cancelLayout = true) {
+    if (cancelLayout) arrangements.delete(tree.id)
     for (const node of tree.nodes) if (node.automatic) {
       (tree.childPositions ??= {})[node.docId] = { x: node.x, y: node.y }
     }
@@ -58,9 +67,11 @@ export function createWorkspace(storage: Persistence) {
   }
 
   function serialize<T>(operation: () => Promise<T>) {
+    // Reject via a Promise even when the instance was disposed while waiting.
+    const run = async () => { ensureActive(); return operation() }
     const result = queue.then(() => navigator.locks
-      ? navigator.locks.request('siyuan-tasktree-workspace', operation)
-      : operation())
+      ? navigator.locks.request('siyuan-tasktree-workspace', run)
+      : run())
     queue = result.catch(() => undefined)
     return result
   }
@@ -70,34 +81,56 @@ export function createWorkspace(storage: Persistence) {
   }
 
   function publish(workspace: Workspace, documents: TaskDocument[]) {
+    ensureActive()
+    const retained = new Set(workspace.trees.map(tree => tree.id))
+    for (const id of views.keys()) if (!retained.has(id)) {
+      views.delete(id)
+      initializedViews.delete(id)
+      arrangements.delete(id)
+    }
     const global = new Map<string, TaskDocument>(workspace.trees.flatMap(tree => tree.missingDocuments ?? []).map(doc => [doc.id, { ...doc, status: 'todo', missing: true as const }]))
     for (const doc of documents) global.set(doc.id, doc)
     state.documents = Object.fromEntries(global)
     state.workspace = applyViews({ ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) })
   }
 
-  async function load() {
+  async function loadDraft() {
     const workspace = await storage.load()
+    ensureActive()
+    // Exclusions belong to this live workspace, not the native schema or AV.
+    const previous = new Map(state.workspace.trees.map(tree => [tree.id, tree.excluded]))
+    for (const tree of workspace.trees) {
+      const excluded = previous.get(tree.id)
+      if (excluded?.length) tree.excluded = [...excluded]
+    }
+    return workspace
+  }
+
+  async function load() {
+    const workspace = await loadDraft()
     const documents = await documentIndex(workspace)
+    ensureActive()
     await storage.sync(workspace, documents, false)
     publish(workspace, [...documents.values()])
     state.ready = true
     state.error = ''
   }
 
-  function refresh() {
+  function refresh(): Promise<void> {
+    if (disposed) return Promise.resolve()
     if (refreshPending) {
       refreshAgain = true
       return refreshPending
     }
-    refreshPending = serialize(async () => {
-      do {
-        refreshAgain = false
-        await load()
-      } while (refreshAgain)
-    }).catch(error => {
-      state.error = error instanceof Error ? error.message : String(error)
-    }).finally(() => { refreshPending = undefined })
+    // Each pass releases the cross-window lock and yields to queued edits.
+    // Coalesce hints while a pass is active, including hints during failure.
+    refreshAgain = false
+    refreshPending = serialize(load).catch(error => {
+      if (!disposed) state.error = error instanceof Error ? error.message : String(error)
+    }).then(() => {
+      refreshPending = undefined
+      if (refreshAgain && !disposed) return refresh()
+    })
     return refreshPending
   }
 
@@ -108,10 +141,12 @@ export function createWorkspace(storage: Persistence) {
 
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
     return serialize(async () => {
-      const draft = await storage.load()
+      const draft = await loadDraft()
       if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+      const original = draft.trees.flatMap(tree => tree.nodes.map(node => node.docId))
       await change(draft)
-      const documents = await documentIndex(draft)
+      const documents = await readTreeDocuments([...original, ...draft.trees.flatMap(tree => tree.nodes.map(node => node.docId))])
+      ensureActive()
       await storage.sync(draft, documents, true)
       publish(draft, [...documents.values()])
     })
@@ -161,12 +196,34 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  function removeNode(id: string, docId: string) {
-    return editGraph(id, (tree, graph) => {
-      if (!graph.nodes.some(node => node.docId === docId)) throw new Error('这张任务树中已没有该节点。')
-      removeMember(tree, docId)
-      if (!tree.excluded?.includes(docId)) (tree.excluded ??= []).push(docId)
+  function prepareRemoval(treeId: string, docId?: string) {
+    const context = removalContext(state.workspace.trees, treeId)
+    return async () => serialize(async () => {
+      const draft = await loadDraft()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+      const index = await documentIndex(draft)
+      const docs = [...index.values()]
+      const graphs = draft.trees.map(tree => withSubtasks(tree, docs))
+      if (context !== removalContext(graphs, treeId)) {
+        throw new Error('任务树、依赖或共享归属已改变。请关闭对话框，刷新并重新确认。')
+      }
+      if (docId !== undefined) {
+        const graph = graphs.find(tree => tree.id === treeId)!
+        if (!graph.nodes.some(node => node.docId === docId)) throw new Error('这张任务树中已没有该节点。')
+        const tree = draft.trees.find(tree => tree.id === treeId)!
+        removeMember(tree, docId)
+        if (!tree.excluded?.includes(docId)) (tree.excluded ??= []).push(docId)
+      } else {
+        draft.trees = draft.trees.filter(tree => tree.id !== treeId)
+      }
+      ensureActive()
+      await storage.sync(draft, index, true)
+      publish(draft, docs)
     })
+  }
+
+  function removeNode(treeId: string, docId: string) {
+    return prepareRemoval(treeId, docId)()
   }
 
   async function moveNode(id: string, docId: string, point: Point) {
@@ -178,9 +235,9 @@ export function createWorkspace(storage: Persistence) {
 
   async function moveNodes(id: string, positions: Record<string, Point>) {
     const tree = viewTree(id)
-    const members = new Set(tree.nodes.map(node => node.docId))
-    for (const [docId, point] of Object.entries(positions)) {
-      if (members.has(docId)) saveNodePosition(tree, docId, point)
+    for (const node of tree.nodes) {
+      const point = positions[node.docId]
+      if (point) Object.assign(node, point)
     }
     delete tree.layout
     captureView(tree)
@@ -212,75 +269,145 @@ export function createWorkspace(storage: Persistence) {
     return true
   }
 
-  function clearViews() { views.clear(); initializedViews.clear() }
+  function clearViews() { views.clear(); initializedViews.clear(); arrangements.clear() }
+
+  function dispose() {
+    disposed = true
+    refreshAgain = false
+    clearViews()
+  }
 
   function setViewport(id: string, viewport: Viewport) {
     const tree = viewTree(id)
     tree.viewport = viewport
-    captureView(tree)
+    const view = views.get(id)
+    if (view) view.viewport = viewport
+    else captureView(tree, false)
   }
 
-  async function arrange(id: string) {
+  async function arrange(id: string, showArchived = false) {
     const tree = viewTree(id)
-    const { positions, routes } = await layoutGraph(tree)
-    for (const [docId, point] of positions) saveNodePosition(tree, docId, point)
-    const arranged = { ...tree, nodes: tree.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
-    tree.layout = { key: layoutKey(arranged), routes }
-    captureView(tree)
+    // Both the renderer and ELK use the same visible graph. Keep the real
+    // dependencies and the last positions of hidden cards untouched.
+    const visual = showArchived ? tree : withoutArchived(tree, archivedTaskIds(tree, doc => state.documents[doc]?.status))
+    if (!visual.nodes.length) return
+    const ticket = Symbol()
+    arrangements.set(id, ticket)
+    const input = layoutKey(visual)
+    const { positions, routes } = await layoutGraph(visual)
+    if (arrangements.get(id) !== ticket) return
+    arrangements.delete(id)
+    const active = state.workspace.trees.find(item => item.id === id)
+    if (!active) return
+    const current = showArchived ? active : withoutArchived(active, archivedTaskIds(active, doc => state.documents[doc]?.status))
+    if (layoutKey(current) !== input) {
+      initializedViews.delete(id)
+      return
+    }
+    for (const node of active.nodes) {
+      const point = positions.get(node.docId)
+      if (point) Object.assign(node, point)
+    }
+    const arranged = { ...visual, nodes: visual.nodes.map(node => ({ ...node, ...positions.get(node.docId) })) }
+    active.layout = { key: layoutKey(arranged), routes }
+    captureView(active)
   }
 
   async function addDocument(treeId: string, id: string, point?: Point, replacement?: string) {
     const [doc] = await readDocuments([id])
     if (!doc) throw new Error('找不到这篇思源文档。')
-    await editGraph(treeId, (tree, graph, documents) => {
+    await editGraph(treeId, async (tree, graph, documents) => {
       if (replacement) {
         if (documents.has(replacement)) throw new Error('原文档已恢复，请刷新后重试。')
         replaceMember(tree, graph, replacement, doc)
         return
       }
-      tree.excluded = tree.excluded?.filter(item => item !== id)
       if (tree.nodes.some(node => node.docId === id)) return
+      if (tree.excluded?.length) {
+        const subtree = await readTreeDocuments([id])
+        if (!subtree.has(id)) throw new Error('找不到这篇思源文档，请刷新后重试。')
+        tree.excluded = tree.excluded.filter(item => !subtree.has(item))
+      }
       const existing = tree.nodes.at(-1)
       const position = point ?? { x: existing?.x ?? 0, y: existing ? existing.y + 108 : 0 }
       tree.nodes.push({ docId: id, title: doc.title, ...position })
     })
   }
 
-  function changeStatus(treeId: string, id: string, status: TaskStatus) {
+  function changeStatus(treeId: string, id: string, status: Exclude<TaskStatus, 'archived'>, scope: 'tree' | 'global' = 'tree') {
+    const expected = state.documents[id]?.status
     return serialize(async () => {
-      const workspace = await storage.load()
+      const workspace = await loadDraft()
       if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
       const tree = workspace.trees.find(item => item.id === treeId)
       if (!tree) throw new Error('这张任务树已不存在。')
       const index = await documentIndex(workspace)
+      ensureActive()
       await storage.sync(workspace, index, false)
-      const graph = withSubtasks(tree, [...index.values()])
+      const projected = workspace.trees.map(item => withSubtasks(item, [...index.values()]))
+      const graph = projected.find(item => item.id === tree.id)!
       if (!graph.nodes.some(node => node.docId === id)) throw new Error('这张任务树中已没有该节点。')
       const documents = Object.fromEntries(index)
       if (!documents[id]) throw new Error('找不到这篇思源文档。')
       const global = Object.fromEntries(workspace.trees.flatMap(item => item.missingDocuments ?? []).map(doc => [doc.id, { ...doc, status: 'todo' as const, missing: true as const }]))
       Object.assign(global, documents)
-      if (aggregateTasks(global)[id]?.composite) throw new Error('聚合任务状态由子任务计算，请修改原子任务的状态。')
-      if (status !== 'todo' && status !== documents[id].status && dependenciesFor(graph, id, global).hard.length) {
-        throw new Error('请先完成当前树中的硬依赖。')
+      const summaries = aggregateTasks(global, projected)
+      if (summaries[id]?.composite) throw new Error('聚合任务状态由子任务计算，请修改原子任务的状态。')
+      if (documents[id].status === status) return publish(workspace, [...index.values()])
+      if (documents[id].status === 'archived' || (expected && documents[id].status !== expected)) {
+        throw new Error('任务状态已改变，请刷新确认后重试。')
       }
+      if (status !== 'todo') {
+        if (scope === 'global') {
+          if (executionByTree(projected, global, summaries)[id]?.global.status !== 'executable') {
+            throw new Error('其他任务或依赖已变化，请刷新并检查所有任务树中的前置条件。')
+          }
+        } else if (dependenciesFor(graph, id, global, summaries).hard.length) {
+          throw new Error('请先完成当前树中的硬依赖。')
+        }
+      }
+      ensureActive()
       await storage.setStatus(id, status)
       documents[id].status = status
       // Recompute and materialize all affected ancestors before publishing.
+      ensureActive()
       await storage.sync(workspace, index, false)
       publish(workspace, Object.values(documents))
+    })
+  }
+
+  function changeArchived(id: string, archive: boolean) {
+    return serialize(async () => {
+      const workspace = await loadDraft()
+      if (workspace.readOnlyReason) throw new Error(workspace.readOnlyReason)
+      const index = await documentIndex(workspace)
+      ensureActive()
+      await storage.sync(workspace, index, false)
+      const doc = index.get(id)
+      if (!doc || doc.missing || !workspace.trees.some(tree => withSubtasks(tree, [...index.values()]).nodes.some(node => node.docId === id))) {
+        throw new Error('这项任务已不可用。')
+      }
+      if (doc.status !== (archive ? 'done' : 'archived')) {
+        throw new Error(archive ? '只能归档已完成的任务。' : '这项任务未归档。')
+      }
+      ensureActive()
+      await storage.setStatus(id, archive ? 'archived' : 'done')
+      ensureActive()
+      await storage.sync(workspace, index, false)
+      publish(workspace, [...index.values()])
     })
   }
 
   function changeAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
     return serialize(async () => {
       await storage.load()
+      ensureActive()
       await storage.setAttribute(id, field, value)
       await load()
     })
   }
 
-  return { state, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeAttribute, connect, setEdgeKind, deleteEdge, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>
