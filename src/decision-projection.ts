@@ -1,4 +1,4 @@
-import { aggregateTasks } from './graph.ts'
+import { aggregateTasks, constraintEdges } from './graph.ts'
 import type { Dependency, TaskDocument, TaskTree } from './graph.ts'
 import { executionByTree } from './execution.ts'
 import { calculateDecisions, effectiveDeadline } from './decision.ts'
@@ -31,8 +31,8 @@ export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], d
       if (!children.has(edge.target)) children.set(edge.target, [])
       children.get(edge.target)!.push(edge.source)
     }
-    for (const edge of tree.edges) {
-      put(relations, edge, tree.id)
+    for (const edge of tree.edges) put(relations, edge, tree.id)
+    for (const edge of constraintEdges(tree)) {
       if (edge.kind !== 'hard') continue
       const descendants = (root: string) => {
         const found = [root], seen = new Set(found)

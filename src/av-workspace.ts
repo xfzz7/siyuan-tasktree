@@ -6,7 +6,7 @@ import type { Cell, DatabaseRef, Operation, Row } from './av'
 import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, sourceOptions, statusOptions } from './av-schema'
 import type { Schema } from './av-schema'
 import { formatDashboard } from './av-dashboard'
-import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
+import { aggregateTasks, constraintEdges, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { documentValidity, jsonFile, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
 import { pruneDeletedDocuments } from './deleted-documents'
@@ -220,7 +220,7 @@ export function planUpdates(schema: Schema, current: ReturnType<typeof readWorks
       const stored = { source: edge.source, target: edge.target, kind: edge.kind, tree: tree.id, origin }
       targetEdges.set(edgeKey(stored), { edge: stored, effective: active })
     }
-    const activeManual = new Set(graph.edges.filter(edge => !edge.hierarchy).map(edge => edge.source + ':' + edge.target))
+    const activeManual = new Set(constraintEdges(graph).filter(edge => !edge.hierarchy).map(edge => edge.source + ':' + edge.target))
     const activeParent = new Set(graph.edges.filter(edge => edge.hierarchy).map(edge => edge.source + ':' + edge.target))
     for (const edge of tree.edges) record(edge, 'manual', activeManual.has(edge.source + ':' + edge.target))
     for (const [parentChild, kind] of Object.entries(tree.childKinds ?? {})) {

@@ -1,3 +1,5 @@
+import { topologicalOrder } from './topology.ts'
+
 /** Pure decision heuristic. Values are decision aids, not scheduling guarantees. */
 export const DECISION = {
   importance: { 高: 85, 中: 45, 低: 20 },
@@ -60,13 +62,8 @@ export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[])
     next.get(edge.source)!.add(edge.target)
   }
   // Reject cycles explicitly: a score derived from an inconsistent network is misleading.
-  const degree = new Map(tasks.map(t => [t.id, 0]))
-  for (const children of next.values()) for (const id of children) degree.set(id, degree.get(id)! + 1)
-  const queue = [...degree].filter(([, n]) => !n).map(([id]) => id)
-  for (let i = 0; i < queue.length; i++) for (const child of next.get(queue[i]) ?? []) {
-    const n = degree.get(child)! - 1; degree.set(child, n); if (!n) queue.push(child)
-  }
-  if (queue.length !== tasks.length) throw new Error('有效硬依赖包含循环，无法计算决策建议。')
+  const queue = topologicalOrder(byId.keys(), next)
+  if (!queue || queue.length !== tasks.length) throw new Error('有效硬依赖包含循环，无法计算决策建议。')
   // Reverse topological order. A single successor needs only its totals.
   // At forks, count the union of rated descendants, never inherited scores.
   const result = new Map<string, DecisionResult>()
