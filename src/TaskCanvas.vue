@@ -112,7 +112,7 @@ const treeNodes = computed<GraphNode[]>(() => projection.value.visible.map(node 
   else if (pending.hard.length) state = { label: (aggregate?.status ?? doc.status) === 'doing' ? '进行中 · 硬依赖冲突' : '待前置', tone: 'locked', symbol: '▣' }
   else if ((aggregate?.status ?? doc.status) === 'doing') state = { label: '进行中', tone: 'doing', symbol: '◐' }
   else if (pending.soft.length) state = { label: '有未完成的软依赖', tone: 'warn', symbol: '!' }
-  if (doc && !doc.missing) {
+  if (doc && !doc.missing && !isComplete(aggregate?.status ?? doc.status)) {
     const due = doc.attributes?.due
     const level = urgency(due && { timestamp: due.end ?? due.timestamp, hasTime: due.hasTime })
     const hints = level === 'overdue' ? ['逾期'] : level === 'urgent' ? ['临近截止'] : []

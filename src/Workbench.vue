@@ -81,6 +81,8 @@ const tree = computed(() => state.workspace.trees.find(item => item.id === treeI
 const matrix = useDecisionLayout(() => tree.value, () => state.workspace.trees, () => state.documents, () => selected.value)
 const { scope, mode: matrixMode, filter: matrixFilter, lines: matrixLines, showDone, showArchive, cardData } = matrix
 const allScope = computed(() => decisionView.value && (scope.value === 'all' || !tree.value))
+const hiddenBlocked = computed(() => matrixFilter.value === 'executable' &&
+  matrix.projection.value.tasks.some(task => matrix.projection.value.execution[task.id]?.global.status === 'blocked'))
 const matrixError = computed(() => decisionView.value ? matrix.scoring.value.error : '')
 const ownScore = computed(() => decisionView.value ? matrix.own.value.get(selected.value) : undefined)
 const recommendation = computed(() => decisionView.value && matrixMode.value === 'action' ? matrix.scoring.value.decisions?.get(selected.value) : undefined)
@@ -356,11 +358,13 @@ function startCreate() {
 }
 
 function createAndAdd() {
+  const targetId = treeId.value
   void run(async () => {
+    if (state.workspace.readOnlyReason) throw new Error(state.workspace.readOnlyReason)
     if (!createdDoc.value) createdDoc.value = await createDocument(notebookId.value, name.value.trim())
     for (let attempt = 0; attempt < 14; attempt++) {
       if ((await readDocuments([createdDoc.value])).length) {
-        await addFromPicker(createdDoc.value)
+        await addFromPicker(createdDoc.value, targetId)
         return
       }
       await new Promise(resolve => setTimeout(resolve, 400))
@@ -421,7 +425,7 @@ function dateText(timestamp: number | undefined, hasTime = false) {
 
 function updateStatus(status: Exclude<TaskStatus, 'archived'>) {
   if (!memberTree.value || (decisionView.value && status !== 'todo' && execution.value?.global.status !== 'executable')) return
-  void run(() => props.model.changeStatus(memberTree.value!.id, selected.value, status))
+  void run(() => props.model.changeStatus(memberTree.value!.id, selected.value, status, decisionView.value ? 'global' : 'tree'))
 }
 
 function toggleArchive() {
@@ -563,10 +567,10 @@ function confirmRemoval() {
         <p v-if="success" class="tt-confirmation" role="status"><span aria-hidden="true">✓</span>{{ success }}</p>
         <p v-if="state.workspace.readOnlyReason" class="tt-alert" role="status">{{ state.workspace.readOnlyReason }}</p>
         <p v-if="!decisionView && tree?.hiddenEdgeCount" class="tt-alert" role="status">
-          {{ tree.hiddenEdgeCount }} 条手动依赖形成循环，暂未显示。
+          {{ tree.hiddenEdgeCount }} 条手动依赖因循环隐藏，硬约束仍生效。
         </p>
         <p v-if="!decisionView && deadlocked" class="tt-alert" role="status">
-          硬依赖与父子关系形成死锁，请检查连线。
+          硬依赖存在执行死锁，请检查连线和父子关系。
         </p>
         <div v-if="matrixError" class="tt-alert" role="alert">
           <span>{{ matrixError }}</span><button v-if="matrixMode === 'action'" class="tt-btn" @click="matrixMode = 'raw'">看原始坐标</button>
@@ -596,10 +600,13 @@ function confirmRemoval() {
             </div>
             <div v-else-if="!decisionView && tree && !showArchived && archived.size === tree.nodes.length" class="tt-empty tt-graph-empty">
               <h2>这棵树的任务已全部归档</h2>
+              <button class="tt-btn" @click="showArchived = true">显示已归档</button>
             </div>
             <div v-else-if="decisionView && !cardData.groups.length && (!matrixError || matrixMode === 'raw')" class="tt-matrix-empty">
               {{ state.workspace.trees.length ? '没有符合条件的任务' : '还没有任务' }}
-              <button v-if="state.workspace.trees.length && matrixFilter === 'executable'" class="tt-btn" @click="matrixFilter = 'unfinished'">含阻塞任务</button>
+              <button v-if="hiddenBlocked" class="tt-btn" @click="matrixFilter = 'unfinished'">查看阻塞任务</button>
+              <button v-else-if="!showDone && matrix.projection.value.tasks.some(t => t.finished && !cardData.archived.has(t.id))" class="tt-btn" @click="showDone = true">显示已完成</button>
+              <button v-else-if="!showArchive && cardData.archived.size" class="tt-btn" @click="showArchive = true">显示已归档</button>
             </div>
           </div>
           <aside class="tt-detail" v-if="member || edge || expanded.length" aria-label="任务与依赖详情">

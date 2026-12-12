@@ -117,3 +117,94 @@ test('business refresh preserves the current canvas position and viewport', asyn
     deepStrictEqual(tree.viewport, { x: 2, y: 3, zoom: 0.8 })
   } finally { globalThis.fetch = fetch0 }
 })
+
+test('failed refresh does not swallow a newer hint or starve an edit', async () => {
+  const order: string[] = []
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<void>()
+  const model = createWorkspace({
+    async load() {
+      order.push('load')
+      if (order.length === 1) {
+        started.resolve()
+        await gate.promise
+        throw Error('unavailable')
+      }
+      return { version:1, trees:[] }
+    },
+    async sync(_w: unknown, _d: unknown, edit: boolean) { order.push(edit ? 'edit' : 'refresh') },
+    dashboardID() { return '' },
+  })
+  const first = model.refresh()
+  await started.promise
+  const edit = model.edit(()=>{})
+  const follow = model.refresh()
+  gate.resolve()
+  await Promise.all([first, edit, follow])
+  deepStrictEqual(order, ['load','load','edit','load','refresh'])
+  strictEqual(model.state.error,'')
+})
+
+test('unloading drops pending refreshes and rejects queued mutations', async () => {
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<void>()
+  let loads = 0, writes = 0
+  const model = createWorkspace({
+    async load() { loads++; started.resolve(); await gate.promise; return { version:1, trees:[] } },
+    async sync() { writes++ }, dashboardID() { return '' },
+  })
+  const pending = model.refresh()
+  await started.promise
+  const mutation = model.edit(()=>{}).then(()=>false,()=>true)
+  model.dispose()
+  gate.resolve()
+  await pending
+  await model.refresh()
+  strictEqual(await mutation,true)
+  strictEqual(loads,1)
+  strictEqual(writes,0)
+  strictEqual(model.state.ready,false)
+})
+
+test('late ELK results never erase a newer manual position', async () => {
+  const model = createWorkspace({ dashboardID() { return '' } })
+  model.state.workspace.trees.push({ id:'t', name:'t', nodes:['a','b'].map(docId=>({docId,title:docId,x:0,y:0})), edges:[] })
+  const layout = model.arrange('t')
+  await model.moveNode('t','a',{x:345,y:432})
+  await layout
+  const tree = model.state.workspace.trees[0]
+  strictEqual(tree.nodes[0].x,345)
+  strictEqual(tree.layout,undefined)
+})
+
+test('matrix rechecks global blockers at commit time while local actions retain tree scope', async t => {
+  const ids = ['a','b']
+  const original = globalThis.fetch
+  t.after(()=>{ globalThis.fetch = original })
+  globalThis.fetch = async (_url, options) => {
+    const { stmt } = JSON.parse(String(options?.body))
+    return Response.json({ code:0, data:stmt.includes('b.id IN') ? ids.map(id=>({id,box:'book',path:'/'+id+'.sy',content:id})) : [] })
+  }
+  let blocked = false, status = 'todo', writes = 0
+  const nodes = ids.map(docId=>({docId,title:docId,x:0,y:0}))
+  const model = createWorkspace({
+    async load() { return { version:1, trees:[
+      {id:'t', name:'T', nodes, edges:[]},
+      {id:'other', name:'Other', nodes, edges:blocked ? [{source:'b',target:'a',kind:'hard'}] : []},
+    ] } },
+    async sync(_w:unknown, docs: Map<string,{status:string}>) { docs.get('a')!.status=status },
+    async setStatus(_id:string,value:string) { writes++; status=value },
+    dashboardID() { return '' },
+  })
+  await model.refresh()
+  blocked = true
+  const globalAttempt = await model.changeStatus('t','a','doing','global').then(()=>'',(e:Error)=>e.message)
+  strictEqual(globalAttempt.includes('所有任务树'),true)
+  strictEqual(writes,0)
+  await model.changeStatus('t','a','doing')
+  strictEqual(writes,1)
+  status='archived'
+  const staleAttempt = await model.changeStatus('t','a','todo').then(()=>false,()=>true)
+  strictEqual(staleAttempt,true)
+  strictEqual(writes,1)
+})

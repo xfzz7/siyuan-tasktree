@@ -61,6 +61,7 @@ export default class TaskTreePlugin extends Plugin {
     this.eventBus.on('open-menu-doctree', this.onDocTree)
     this.eventBus.on('click-editortitleicon', this.onEditorTitle)
     this.eventBus.on('ws-main', this.onKernelEvent)
+    this.startRefresh()
     // Enabling a plugin after the layout is already ready must also initialize
     // its database; onLayoutReady is not guaranteed to run in that case.
     void model.refresh()
@@ -69,10 +70,15 @@ export default class TaskTreePlugin extends Plugin {
   onLayoutReady() {
     if (!this.model) return
     void this.model.refresh()
+    this.startRefresh()
+  }
+
+  private startRefresh() {
+    if (this.timer !== undefined) return
     window.addEventListener('focus', this.refresh)
     this.timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      if (this.mounts.size || Date.now() - this.lastBackgroundRefresh >= 60000) {
+      if (this.workbenchTab || this.mobileDialog || Date.now() - this.lastBackgroundRefresh >= 60000) {
         this.lastBackgroundRefresh = Date.now()
         this.refresh()
       }
@@ -84,9 +90,12 @@ export default class TaskTreePlugin extends Plugin {
   }
 
   onunload() {
+    this.model?.dispose()
+    this.model = undefined
     this.mobileDialog?.destroy()
     window.removeEventListener('focus', this.refresh)
     window.clearInterval(this.timer)
+    this.timer = undefined
     this.eventBus.off('open-menu-doctree', this.onDocTree)
     this.eventBus.off('click-editortitleicon', this.onEditorTitle)
     this.eventBus.off('ws-main', this.onKernelEvent)
@@ -130,7 +139,9 @@ export default class TaskTreePlugin extends Plugin {
 
   private openDocument = (id: string) => {
     if (this.mobile) {
-      this.mobileDialog?.destroy()
+      this.model?.dispose()
+    this.model = undefined
+    this.mobileDialog?.destroy()
       openMobileFileById(this.app, id)
       return
     }
