@@ -1,3 +1,4 @@
+import { inheritDecisionAttributes } from './decision-inheritance'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { TaskDocument, TaskTree } from './graph'
 import { projectDecisionInputs } from './decision-projection'
@@ -33,7 +34,11 @@ export function useDecisionLayout(
   const projection = computed(() => projectDecisionInputs(active.value, trees(), docs()))
   const own = computed(() => calculateDecisions(projection.value.tasks, []))
   const scoring = computed(() => {
-    try { return { decisions: calculateDecisions(projection.value.tasks, projection.value.effective), error: '' } }
+    try {
+      const p = projection.value
+      const inheritance = inheritDecisionAttributes(p.tasks, p.composition)
+      return { inheritance, decisions: calculateDecisions(p.tasks, p.effective, inheritance), error: '' }
+    }
     catch (e) { return { decisions: undefined, error: e instanceof Error ? e.message : String(e) } }
   })
   const archived = computed(() => new Set(projection.value.tasks.filter(task =>

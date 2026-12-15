@@ -204,3 +204,51 @@ test('source paths reuse the winning hard edges; ties, completion and unlinking 
   assert.deepEqual(decisionPath(unlinked, 'a', 'deadline'), [])
   assert.equal(unlinked.get('a')!.deadline, undefined)
 })
+
+test('composition supplies a floor before hard propagation without multiplying parent weights or feeding back', async () => {
+  const { inheritDecisionAttributes, decisionExplanation } = await import('../src/decision-inheritance.ts')
+  const tasks: import('../src/decision.ts').DecisionTask[] = [
+    { id: 'root', importance: '高', deadline: 50 }, { id: 'parent', importance: '低', deadline: 40 },
+    { id: 'other', importance: '中', deadline: 30 }, { id: 'child', deadline: 20 },
+    { id: 'leaf' }, { id: 'prior' }, { id: 'soft' }, { id: 'closed', importance: '高', deadline: 1, finished: true },
+  ]
+  const composition = [{ source: 'parent', target: 'root' }, { source: 'child', target: 'parent' },
+    { source: 'child', target: 'other' }, { source: 'leaf', target: 'child' }, { source: 'leaf', target: 'closed' }]
+  const edges = [{ source: 'prior', target: 'leaf', kind: 'hard' as const },
+    { source: 'leaf', target: 'root', kind: 'hard' as const }, { source: 'soft', target: 'leaf', kind: 'soft' as const }]
+  const inheritance = inheritDecisionAttributes(tasks, [...composition, composition[1]])
+  const result = calculateDecisions(tasks, edges, inheritance)
+  assert.equal(result.get('leaf')?.importanceSource, 'root')
+  assert.equal(result.get('leaf')?.ownDeadline, undefined)
+  assert.equal(result.get('leaf')?.deadline, 20)
+  assert.equal(result.get('root')?.deadline, 50) // no feedback to the parent
+  assert.equal(result.get('root')?.importanceSource, undefined)
+  assert.equal(result.get('prior')?.weight, 1) // only root has an original downstream rating
+  assert.equal(result.get('soft')?.importance, undefined)
+  assert.deepEqual(decisionExplanation(result, inheritance, 'prior', 'deadline'), { hard: ['prior', 'leaf'], ancestors: ['child'] })
+  assert.equal(inheritance.get('child')?.deadline?.source, 'child')
+  const removed = inheritDecisionAttributes(tasks, composition.filter(e => e.source !== 'child'))
+  assert.equal(removed.get('leaf')?.importance, undefined)
+  assert.equal(removed.get('leaf')?.deadline?.value, 20)
+  assert.deepEqual(inheritDecisionAttributes(tasks, composition.reverse()), inheritance)
+})
+
+test('inheritance scope is independent of blockers and combines multi-tree memberships by ID', async () => {
+  const { projectDecisions } = await import('../src/decision-projection.ts')
+  const docs: Record<string, import('../src/graph.ts').TaskDocument> = Object.fromEntries(['grand', 'parent', 'child'].map(id =>
+    [id, { id, title: id, path: '', status: 'todo' }]))
+  docs.grand.attributes = { importance: '高', due: { timestamp: 1000, hasTime: true } }
+  const tree = (id: string, child: string, parent: string) => ({
+    id, name: id, nodes: [child, parent].map(docId => ({ docId, title: docId, x: 0, y: 0 })),
+    edges: [], composition: [{ source: child, target: parent }],
+  })
+  const first = tree('one', 'child', 'parent'), second = tree('two', 'parent', 'grand')
+  const all = [first, second]
+  assert.equal(projectDecisions([first], all, docs).decisions.get('child')?.importance, undefined)
+  const global = projectDecisions(all, all, docs)
+  assert.equal(global.decisions.get('child')?.importance, 85)
+  assert.equal(global.decisions.get('child')?.deadline, 1000)
+  assert.equal(global.decisions.get('child')?.weight, 0)
+  assert.equal(global.execution.child.global.status, 'executable')
+  assert.equal(docs.child.attributes, undefined)
+})

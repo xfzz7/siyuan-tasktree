@@ -1,3 +1,4 @@
+import type { Inheritance } from './decision-inheritance.ts'
 import { topologicalOrder } from './topology.ts'
 
 /** Pure decision heuristic. Values are decision aids, not scheduling guarantees. */
@@ -55,11 +56,11 @@ function forkTotals(order: string[], next: Map<string, Set<string>>, tasks: Map<
 
 // For equal values prefer self, then the lowest source ID and next-hop ID.
 function preferSource(source: string, via: string, current?: string, currentVia?: string) {
-  return current !== undefined && (source < current || (source === current && currentVia !== undefined && via < currentVia))
+  return current !== undefined && currentVia !== undefined && (source < current || (source === current && via < currentVia))
 }
 
 /** Evaluate the active hard DAG. Scores and provenance are independent of display filters. */
-export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[]): Map<string, DecisionResult> {
+export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[], inherited?: Inheritance): Map<string, DecisionResult> {
   const byId = new Map(tasks.map(t => [t.id, t]))
   const next = new Map<string, Set<string>>()
   for (const edge of edges) {
@@ -78,8 +79,10 @@ export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[])
     const task = byId.get(id)!
     const base = task.importance ? DECISION.importance[task.importance] : undefined
     const ownDeadline = Number.isFinite(task.deadline) ? task.deadline : undefined
-    let deadline = ownDeadline, highest: number | undefined = base
-    let importanceSource: string | undefined, deadlineSource: string | undefined
+    const floor = inherited?.get(id)
+    let deadline = floor?.deadline?.value ?? ownDeadline, highest: number | undefined = floor?.importance?.value ?? base
+    let importanceSource = floor?.importance?.parent ? floor.importance.source : undefined
+    let deadlineSource = floor?.deadline?.parent ? floor.deadline.source : undefined
     let importanceVia: string | undefined, deadlineVia: string | undefined
     const fork = totals.get(id)
     let downstreamCount = fork?.count ?? 0, weight = fork?.weight ?? 0

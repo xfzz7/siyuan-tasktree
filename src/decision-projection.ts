@@ -1,3 +1,5 @@
+import { inheritDecisionAttributes } from './decision-inheritance.ts'
+import type { Composition } from './decision-inheritance.ts'
 import { aggregateTasks, constraintEdges } from './graph.ts'
 import type { Dependency, TaskDocument, TaskTree } from './graph.ts'
 import { executionByTree } from './execution.ts'
@@ -15,6 +17,7 @@ export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], d
     return doc && !doc.missing ? [{ id, importance: doc.attributes?.importance, deadline: effectiveDeadline(doc.attributes?.due), finished: aggregates[id]?.status === 'done' }] : []
   })
   const valid = new Set(tasks.map(task => task.id))
+  const composition: Composition[] = []
   const relations = new Map<string, MatrixEdge>()
   const effective = new Map<string, MatrixEdge>()
   const put = (map: Map<string, MatrixEdge>, edge: Dependency, treeId: string) => {
@@ -28,6 +31,7 @@ export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], d
   for (const tree of trees) {
     const children = new Map<string, string[]>()
     for (const edge of tree.composition ?? []) {
+      composition.push(edge)
       if (!children.has(edge.target)) children.set(edge.target, [])
       children.get(edge.target)!.push(edge.source)
     }
@@ -48,11 +52,12 @@ export function projectDecisionInputs(trees: TaskTree[], allTrees: TaskTree[], d
       }
     }
   }
-  return { tasks, execution, relations: [...relations.values()], effective: [...effective.values()] }
+  return { tasks, execution, composition, relations: [...relations.values()], effective: [...effective.values()] }
 }
 
 /** Strict scoring entry point for consumers that require a decision result. */
 export function projectDecisions(...args: Parameters<typeof projectDecisionInputs>) {
   const inputs = projectDecisionInputs(...args)
-  return { ...inputs, decisions: calculateDecisions(inputs.tasks, inputs.effective) }
+  const inheritance = inheritDecisionAttributes(inputs.tasks, inputs.composition)
+  return { ...inputs, inheritance, decisions: calculateDecisions(inputs.tasks, inputs.effective, inheritance) }
 }
