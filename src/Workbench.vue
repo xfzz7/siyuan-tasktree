@@ -72,6 +72,7 @@ const search = ref('')
 const results = ref<TaskDocument[]>([])
 const replacement = ref('')
 const requested = ref('')
+let pendingRemoval: (() => Promise<void>) | undefined
 const searching = ref(false)
 const dialogError = ref('')
 const notebookId = ref('')
@@ -242,16 +243,24 @@ watch(() => [treeId.value, tree.value?.nodes.length ?? 0] as const, async ([id, 
   } catch (error) { notice.value = message(error) }
 }, { flush: 'post', immediate: true })
 
-watch(() => props.selection.revision, async revision => {
-  if (revision <= lastSelection) return
+// A document menu can open a brand-new workbench. Wait for the dialog ref:
+// an immediate watcher runs during setup, even with flush: 'post'.
+watch([dialog, () => props.selection.revision], async ([element, revision]) => {
+  if (!element || revision <= lastSelection) return
   lastSelection = revision
   if (props.selection.treeId) selectTree(props.selection.treeId)
   if (props.selection.docId) {
     requested.value = props.selection.docId
     props.selection.docId = ''
-    await openDialog('add-request')
+    try {
+      await openDialog('add-request')
+    } catch (error) {
+      requested.value = ''
+      mode.value = ''
+      notice.value = `无法打开任务树选择框，请从文档菜单重试：${message(error)}`
+    }
   }
-}, { immediate: true, flush: 'post' })
+}, { flush: 'post' })
 
 watch([search, mode, creating], ([term, active, create]) => {
   clearTimeout(searchTimer)
@@ -307,7 +316,6 @@ async function run(action: () => Promise<unknown>, inDialog = false) {
   }
 }
 
-let pendingRemoval: (() => Promise<void>) | undefined
 async function openDialog(kind: typeof mode.value) {
   if (treeMenu.value) treeMenu.value.open = false
   pendingRemoval = kind === 'delete-tree' ? props.model.prepareRemoval(deletingTree.value!.id)

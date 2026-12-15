@@ -187,9 +187,8 @@ export default class TaskTreePlugin extends Plugin {
 
   private openDocument = (id: string) => {
     if (this.mobile) {
-      this.model?.dispose()
-    this.model = undefined
-    this.mobileDialog?.destroy()
+      // Opening a document closes the view, not the plugin's shared workspace.
+      this.mobileDialog?.destroy()
       openMobileFileById(this.app, id)
       return
     }
