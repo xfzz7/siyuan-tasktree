@@ -86,8 +86,11 @@ export async function documentValidity(ids: string[]) {
       if (!Array.isArray(result?.notebooks) || result.notebooks.some(book => typeof book.closed !== 'boolean' || typeof book.encrypted !== 'boolean')) {
         throw new Error('笔记本列表不完整。')
       }
-      // General SQL does not cover closed or encrypted notebooks completely.
-      return result.notebooks.length > 0 && !result.notebooks.some(book => book.closed || book.encrypted)
+      // A flushed SQL queue and open notebooks do not prove that indexing or
+      // synchronization is complete. Presence is evidence; absence alone is
+      // not proof of deletion. Preserve uncertain records until a stronger
+      // native deletion signal is available.
+      return false
     },
     async query(batch) {
       const stmt = `SELECT COUNT(*) AS count, group_concat(id) AS ids FROM blocks WHERE type = 'd' AND id IN (${batch.map(quote).join(',')}) LIMIT 1`

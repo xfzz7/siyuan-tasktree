@@ -1,0 +1,61 @@
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { build } from 'esbuild'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const dir = await mkdtemp(join(tmpdir(), 'tt-migration-'))
+after(() => rm(dir, { recursive: true, force: true }))
+await build({ entryPoints: ['src/av-schema.ts'], outfile: join(dir, 'schema.mjs'), bundle: true, platform: 'node', format: 'esm', logLevel: 'silent' })
+const { migrateTaskFields, taskFieldSpecs } = await import(pathToFileURL(join(dir, 'schema.mjs')).href)
+const base = () => ({ docID: 'doc', tasks: { avID: 'av', blockID: 'block' } })
+function mock(conflict = false, interrupted = false) {
+  let saved: any, adds = 0, failed = false
+  const db: any = { name: 'tasks', views: [], keyValues: [{ key: { id: 'primary', type: 'block', name: 'task' } }] }
+  if (conflict) db.keyValues.push({ key: { id: 'user-field', type: 'text', name: '重要性' } })
+  globalThis.fetch = async (input, init) => {
+    const path = String(input), body = JSON.parse(String(init?.body)), result: any = { code: 0, msg: '', data: null }
+    if (path.endsWith('attr/setBlockAttrs')) saved = JSON.parse(body.attrs['custom-tasktree-databases'])
+    if (path.endsWith('av/getAttributeView')) result.data = { av: structuredClone(db) }
+    if (path.endsWith('av/addAttributeViewKey')) {
+      assert.equal(body.blockID, 'block', 'migration must address the database block')
+      if (interrupted && adds === 2 && !failed) { failed = true; result.code = 1; result.msg = 'interrupted' }
+      else { adds++; db.keyValues.push({ key: { id: body.keyID, name: body.keyName, type: body.keyType } }) }
+    }
+    if (path.endsWith('transactions')) for (const op of body.transactions[0].doOperations) {
+      if (op.action === 'updateAttrViewColOptions') db.keyValues.find((f: any) => f.key.id === op.id).key.options = op.data
+    }
+    return new Response(JSON.stringify(result), { status: 200 })
+  }
+  return { db, get saved() { return saved }, get adds() { return adds } }
+}
+test('field migration resumes with stable IDs and is idempotent', async () => {
+  const fixture = mock(false, true)
+  await assert.rejects(migrateTaskFields(base()), /interrupted/)
+  const ids = fixture.saved.taskFields
+  const schema = await migrateTaskFields(fixture.saved)
+  assert.deepEqual(schema.taskFields, ids)
+  assert.equal(fixture.adds, Object.keys(taskFieldSpecs).length)
+  await migrateTaskFields(schema)
+  assert.equal(fixture.adds, Object.keys(taskFieldSpecs).length)
+})
+test('same-name user fields are never bound or changed', async () => {
+  const fixture = mock(true)
+  await assert.rejects(migrateTaskFields(base()), /同名/)
+  assert.equal(fixture.adds, 0)
+  assert.equal(fixture.db.keyValues[1].key.id, 'user-field')
+})
+
+test('existing v1.1 schemas gain a board field without changing other IDs', async () => {
+  const fixture = mock()
+  const schema = await migrateTaskFields(base())
+  const original = { ...schema.taskFields }
+  const old = { ...schema, taskFields: { ...schema.taskFields } }
+  delete old.taskFields.board
+  fixture.db.keyValues = fixture.db.keyValues.filter((field: any) => field.key.id !== original.board)
+  const upgraded = await migrateTaskFields(old)
+  for (const key of Object.keys(original).filter(key => key !== 'board')) assert.equal(upgraded.taskFields[key], original[key])
+  assert.ok(upgraded.taskFields.board)
+})

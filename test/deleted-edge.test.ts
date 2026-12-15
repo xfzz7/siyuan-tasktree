@@ -1,30 +1,51 @@
 import { test, after } from 'node:test'
-import { strictEqual } from 'node:assert'
+import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-const dir=await mkdtemp(join(tmpdir(),'tasktree-edge-'))
-after(()=>rm(dir,{recursive:true,force:true}))
-await build({entryPoints:['src/av-workspace.ts'],outfile:join(dir,'av.mjs'),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
-const {isConfirmedDeletedEdge,isConfirmedOfflineDeletedEdge}=await import(pathToFileURL(join(dir,'av.mjs')).href)
-
-test('only an unchanged relation with a confirmed deleted endpoint can be removed',()=>{
- const deleted=new Set(['old'])
- strictEqual(isConfirmedDeletedEdge(['tree'],['tree'],[['old'],['target']],[[],['target']],deleted),true)
- strictEqual(isConfirmedDeletedEdge(['tree'],['tree'],[['old'],['target']],[[],['new']],deleted),false)
- strictEqual(isConfirmedDeletedEdge(['tree'],['different'],[['old'],['target']],[[],['target']],deleted),false)
- strictEqual(isConfirmedDeletedEdge(['tree'],['tree'],[['old'],['target']],[[],['target']],new Set()),false)
- strictEqual(isConfirmedDeletedEdge(['tree'],['tree'],[['old'],['target']],[['new'],['target']],deleted),false)
+import { dependenciesFor, withSubtasks } from '../src/graph.ts'
+const dir = await mkdtemp(join(tmpdir(), 'tasktree-edge-'))
+after(() => rm(dir, { recursive: true, force: true }))
+await build({ entryPoints: ['src/av-workspace.ts'], outfile: join(dir, 'av.mjs'), bundle: true, platform: 'node', format: 'esm', logLevel: 'silent' })
+const { readWorkspace } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+const docA = '20261209000000-aaaaaaa', docB = '20261209000000-bbbbbbb'
+const rowA = '20261209000000-ccccccc', rowB = '20261209000000-ddddddd', treeID = '20261209000000-eeeeeee', edgeID = '20261209000000-fffffff'
+const schema = { tasks: { document:'doc',status:'status',explicit:'explicit',effective:'effective' }, trees: { legacyID:'legacy' }, edges: { tree:'tree',source:'source',target:'target',kind:'kind',origin:'origin' }, edgeDocuments: {source:'sourceDoc', target:'targetDoc'} }
+const field = (id: string, type: string, values: any[]) => ({key:{id,type},values})
+const cell = (blockID: string, value: any) => ({blockID,...value})
+function fixture(source: string[], target: string[], sourceDoc: string, kind = '硬依赖') {
+  return {
+    trees: {keyValues:[field('primary','block',[cell(treeID,{type:'block',block:{content:'Tree'}})])]},
+    tasks: {keyValues:[field('primary','block',[cell(rowA,{type:'block',block:{id:docA,content:'A'}}),cell(rowB,{type:'block',block:{id:docB,content:'B'}})]),field('explicit','relation',[cell(rowA,{relation:{blockIDs:[treeID]}}),cell(rowB,{relation:{blockIDs:[treeID]}})])]},
+    edges: {keyValues:[field('primary','block',[cell(edgeID,{type:'block',block:{content:'edge'}})]),field('tree','relation',[cell(edgeID,{relation:{blockIDs:[treeID]}})]),field('source','relation',[cell(edgeID,{relation:{blockIDs:source}})]),field('target','relation',[cell(edgeID,{relation:{blockIDs:target}})]),field('kind','select',[cell(edgeID,{mSelect:[{content:kind}]})]),field('sourceDoc','text',[cell(edgeID,{text:{content:sourceDoc}})]),field('targetDoc','text',[cell(edgeID,{text:{content:docB}})])]},
+  }
+}
+const docs = [{id:docA,title:'A',path:'A',status:'todo' as const},{id:docB,title:'B',path:'B',status:'todo' as const}]
+test('cleared native relation remains orphaned and blocks its known target', () => {
+  const state = readWorkspace(schema, fixture([], [rowB], docA), {})
+  assert.equal(state.orphanEdges.length, 1)
+  const graph = withSubtasks(state.workspace.trees[0], docs)
+  assert.equal(dependenciesFor(graph, docB, Object.fromEntries(docs.map(d=>[d.id,d]))).hard.length, 1)
+  assert.equal(dependenciesFor(graph, docA, Object.fromEntries(docs.map(d=>[d.id,d]))).hard.length, 0)
 })
-
-test('offline cleanup requires known deleted identity and an unchanged other endpoint',()=>{
- const old='20261209000000-abcdefg', target='20261209000001-abcdefg', changed='20261209000002-abcdefg'
- const rows=new Map([['row',target],['new',changed]])
- const deleted=new Set([old])
- strictEqual(isConfirmedOfflineDeletedEdge([{links:[],doc:old},{links:['row'],doc:target}],rows,deleted),true)
- strictEqual(isConfirmedOfflineDeletedEdge([{links:[],doc:''},{links:['row'],doc:target}],rows,deleted),false)
- strictEqual(isConfirmedOfflineDeletedEdge([{links:[],doc:old},{links:['new'],doc:target}],rows,deleted),false)
- strictEqual(isConfirmedOfflineDeletedEdge([{links:[],doc:old},{links:['row'],doc:target}],rows,new Set()),false)
+test('conflicting auxiliary identity is retained and cannot erase a hard constraint', () => {
+  const state = readWorkspace(schema, fixture([rowA], [rowB], docB), {})
+  assert.equal(state.orphanEdges.length, 1)
+  assert.equal(state.workspace.trees[0].edges.length, 0)
+  assert.equal(state.workspace.trees[0].unresolvedHard[0].target, docB)
+})
+test('an unknown target conservatively constrains all members; soft orphan does not', () => {
+  const hard = readWorkspace(schema, fixture([rowA], [], docA), {})
+  assert.equal(hard.workspace.trees[0].unresolvedHard[0].target, undefined)
+  const soft = readWorkspace(schema, fixture([], [rowB], docA, '软依赖'), {})
+  assert.equal(soft.workspace.trees[0].unresolvedHard, undefined)
+})
+test('missing or unknown dependency type cannot silently become soft', () => {
+  for (const kind of ['', '自定义']) {
+    const state = readWorkspace(schema, fixture([rowA], [rowB], docA, kind), {})
+    assert.equal(state.orphanEdges.length, 1)
+    assert.equal(state.workspace.trees[0].unresolvedHard[0].target, docB)
+  }
 })

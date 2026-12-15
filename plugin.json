@@ -2,14 +2,28 @@
   "name": "siyuan-tasktree",
   "author": "xfzz",
   "url": "https://github.com/xfzz7/siyuan-tasktree",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "minAppVersion": "3.8.11",
-  "backends": ["all"],
-  "frontends": ["desktop", "browser-desktop", "mobile", "browser-mobile"],
+  "backends": [
+    "all"
+  ],
+  "frontends": [
+    "desktop",
+    "browser-desktop",
+    "mobile",
+    "browser-mobile"
+  ],
   "disabledInPublish": true,
-  "displayName": { "default": "TaskTree", "zh-CN": "TaskTree 任务树" },
-  "description": { "default": "以思源文档为节点的任务依赖画布。" },
+  "displayName": {
+    "default": "TaskTree",
+    "zh-CN": "TaskTree 任务树"
+  },
+  "description": {
+    "default": "以思源文档为节点的任务依赖画布。"
+  },
   "icon": "icon.png",
   "preview": "preview.jpg",
-  "readme": { "default": "README.md" }
+  "readme": {
+    "default": "README.md"
+  }
 }

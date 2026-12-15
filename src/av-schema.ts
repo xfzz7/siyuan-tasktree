@@ -1,4 +1,4 @@
-import { nodeID, setupDatabase } from './av'
+import { nodeID, primary, readDatabase, setupDatabase, transaction } from './av'
 import type { DatabaseRef, Option } from './av'
 import { jsonFile, quote, readDirectory, request } from './siyuan'
 import { dashboardTitle, membershipLabel, originalDashboard } from './av-dashboard'
@@ -29,12 +29,27 @@ interface Schema {
   edgeDocuments?: { source: string; target: string }
   recovering?: boolean
   excluded?: Record<string, string[]>
+  taskFields?: TaskFields
+  defaultViews?: Record<'board' | 'list' | 'calendar', { id: string; done: boolean; created?: boolean }>
   tasks: DatabaseRef & { document: string; status: string; explicit: string; effective: string }
   trees: DatabaseRef & { legacyID: string }
   edges: DatabaseRef & {
     tree: string; source: string; target: string; kind: string; origin: string; effective: string; status: string
   }
 }
+
+export type TaskFields = Record<'importance' | 'scheduled' | 'due' | 'duration' | 'execution' | 'blockers' | 'urgency' | 'composite', string> & { board?: string }
+export const taskFieldSpecs = {
+  importance: { name: '重要性', type: 'select', options: [{ name: '高', color: '6' }, { name: '中', color: '3' }, { name: '低', color: '1' }] },
+  scheduled: { name: '计划执行时间', type: 'date' },
+  due: { name: '截止时间', type: 'date' },
+  duration: { name: '预计耗时（分钟）', type: 'number' },
+  execution: { name: '全局可执行性（TaskTree）', type: 'select', options: [{ name: '可执行', color: '4' }, { name: '被阻塞', color: '6' }, { name: '不适用', color: '1' }] },
+  blockers: { name: '阻塞原因（TaskTree）', type: 'text' },
+  urgency: { name: '紧迫性（TaskTree）', type: 'select', options: [{ name: '逾期', color: '6' }, { name: '紧急', color: '5' }, { name: '临近', color: '3' }, { name: '暂不紧急', color: '1' }] },
+  composite: { name: '包含子任务（TaskTree）', type: 'checkbox' },
+  board: { name: '执行状态（TaskTree）', type: 'select', options: [{ name: '被阻塞', color: '6' }, { name: '可开始', color: '4' }, { name: '进行中', color: '3' }, { name: '已完成', color: '1' }] },
+} as const
 
 function newSchema(docID: string): Schema {
   return {
@@ -52,6 +67,15 @@ export function parseSchema(docID: string, raw: string) {
   const schema = JSON.parse(raw) as Schema
   const fields = ['tasks', 'trees', 'edges'] as const
   const shape = newSchema(docID)
+  if (schema.defaultViews && (typeof schema.defaultViews !== 'object' || ['board', 'list', 'calendar'].some(key => {
+    const entry = schema.defaultViews?.[key as keyof NonNullable<Schema['defaultViews']>]
+    return !entry || !idPattern.test(entry.id) || typeof entry.done !== 'boolean' || (entry.created !== undefined && typeof entry.created !== 'boolean')
+  }))) throw new Error('TaskTree 默认视图配置无效。')
+  if (schema.taskFields && (typeof schema.taskFields !== 'object' || Object.keys(taskFieldSpecs).filter(key => key !== 'board' || schema.taskFields?.board !== undefined).some(key =>
+    !idPattern.test((schema.taskFields as unknown as Record<string, string>)[key] ?? '')) ||
+    new Set(Object.values(schema.taskFields)).size !== Object.keys(schema.taskFields).length)) {
+    throw new Error('TaskTree 任务属性字段配置无效。')
+  }
   if (schema.excluded !== undefined && (typeof schema.excluded !== 'object' || schema.excluded === null || Array.isArray(schema.excluded) ||
     Object.entries(schema.excluded).some(([id, docs]) => !id || !Array.isArray(docs) || docs.some(doc => typeof doc !== 'string' || !idPattern.test(doc))))) {
     throw new Error('TaskTree 排除规则配置无效。')
@@ -187,6 +211,37 @@ export function schemaAttrs(schema: Schema) {
 
 export function saveSchema(schema: Schema) {
   return request('attr/setBlockAttrs', { id: schema.docID, attrs: schemaAttrs(schema) })
+}
+
+// Save generated IDs before making changes so a failed migration can resume.
+// Never bind a pre-existing field by name or rewrite an existing view.
+export async function migrateTaskFields(schema: Schema): Promise<Schema> {
+  if (!schema.taskFields || !schema.taskFields.board) {
+    const taskFields = schema.taskFields ? { ...schema.taskFields, board: nodeID() } : Object.fromEntries(Object.keys(taskFieldSpecs).map(key => [key, nodeID()])) as TaskFields
+    schema = { ...schema, taskFields }
+    await saveSchema(schema)
+  }
+  const db = await readDatabase(schema.tasks)
+  const fields = schema.taskFields!
+  for (const [key, spec] of Object.entries(taskFieldSpecs)) {
+    const id = fields[key as keyof TaskFields]!
+    const existing = db.keyValues.find(field => field.key.id === id)
+    if (existing && existing.key.type !== spec.type) throw new Error(`TaskTree 字段「${spec.name}」类型不匹配，请检查数据库。`)
+    if (!existing && db.keyValues.some(field => field.key.name === spec.name)) {
+      throw new Error(`TaskTree 无法安全创建字段「${spec.name}」：已有同名字段，请先重命名原字段。`)
+    }
+  }
+  let previousKeyID = primary(db).key.id
+  for (const [key, spec] of Object.entries(taskFieldSpecs)) {
+    const id = fields[key as keyof TaskFields]!
+    const existing = db.keyValues.find(field => field.key.id === id)
+    if (!existing) await request('av/addAttributeViewKey', { ...schema.tasks, keyID: id, keyName: spec.name, keyType: spec.type, keyIcon: '', previousKeyID })
+    if ('options' in spec && (!existing || !existing.key.options?.length)) {
+      await transaction([{ action: 'updateAttrViewColOptions', ...schema.tasks, id, data: spec.options }])
+    }
+    previousKeyID = id
+  }
+  return schema
 }
 
 export async function installSchema(schema: Schema) {
