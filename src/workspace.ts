@@ -25,7 +25,7 @@ export function createWorkspace(storage: Persistence) {
     error: '',
   })
   let disposed = false
-  const arrangements = new Map<string, symbol>()
+  const arrangements = reactive(new Map<string, symbol>())
   function ensureActive() {
     if (disposed) throw new Error('TaskTree 已停用。')
   }
@@ -294,9 +294,14 @@ export function createWorkspace(storage: Persistence) {
     const ticket = Symbol()
     arrangements.set(id, ticket)
     const input = layoutKey(visual)
-    const { positions, routes } = await layoutGraph(visual)
-    if (arrangements.get(id) !== ticket) return
-    arrangements.delete(id)
+    let result: Awaited<ReturnType<typeof layoutGraph>>
+    try {
+      result = await layoutGraph(visual)
+      if (arrangements.get(id) !== ticket) return
+    } finally {
+      if (arrangements.get(id) === ticket) arrangements.delete(id)
+    }
+    const { positions, routes } = result
     const active = state.workspace.trees.find(item => item.id === id)
     if (!active) return
     const current = showArchived ? active : withoutArchived(active, archivedTaskIds(active, doc => state.documents[doc]?.status))
@@ -407,7 +412,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

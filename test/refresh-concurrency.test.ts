@@ -170,8 +170,10 @@ test('late ELK results never erase a newer manual position', async () => {
   const model = createWorkspace({ dashboardID() { return '' } })
   model.state.workspace.trees.push({ id:'t', name:'t', nodes:['a','b'].map(docId=>({docId,title:docId,x:0,y:0})), edges:[] })
   const layout = model.arrange('t')
+  strictEqual(model.isArranging('t'), true)
   await model.moveNode('t','a',{x:345,y:432})
   await layout
+  strictEqual(model.isArranging('t'), false)
   const tree = model.state.workspace.trees[0]
   strictEqual(tree.nodes[0].x,345)
   strictEqual(tree.layout,undefined)

@@ -424,12 +424,21 @@ function saveViewport(position: Viewport) {
   if (old && old.x === position.x && old.y === position.y && old.zoom === position.zoom) return
   props.model.setViewport(treeId.value, position)
 }
+function canArrange() {
+  const current = tree.value
+  return state.ready && !decisionView.value && !busy.value && !mode.value && !editingTree.value &&
+    !props.model.isArranging(treeId.value) &&
+    !state.workspace.readOnlyReason && !!current?.nodes.some(node => showArchived.value || !archived.value.has(node.docId))
+}
+defineExpose({ canArrange, layout })
+
 function layout() {
+  if (!canArrange()) return
   const requestedTree = treeId.value
   void run(async () => {
     await props.model.arrange(requestedTree, showArchived.value)
     await nextTick()
-    if (treeId.value === requestedTree) await canvas.value?.fit(0.1)
+    if (treeId.value === requestedTree && !decisionView.value) await canvas.value?.fit(0.1)
   })
 }
 
@@ -574,7 +583,7 @@ function confirmRemoval() {
             </template>
             <template v-else>
               <div class="tt-tool-label">整理画布</div>
-              <button class="tt-menu-action" :disabled="!tree?.nodes.length || busy" @click="canvasCommand(layout)">自动排列</button>
+              <button class="tt-menu-action" :disabled="!canArrange()" @click="canvasCommand(layout)">自动排列</button>
               <button class="tt-menu-action" :disabled="!tree?.nodes.length || busy" @click="canvasCommand(() => model.setAllCollapsed(treeId, false))">全部展开</button>
               <button class="tt-menu-action" :disabled="!tree?.nodes.length || busy" @click="canvasCommand(() => model.setAllCollapsed(treeId, true))">全部折叠</button>
               <div v-if="archived.size" class="tt-menu-section"><button class="tt-menu-action" :aria-pressed="showArchived" @click="canvasCommand(() => { showArchived = !showArchived })">显示已归档（{{ archived.size }}）<span v-if="showArchived">✓</span></button></div>
