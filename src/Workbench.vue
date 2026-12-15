@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Connection } from '@vue-flow/core'
 import TaskCanvas from './TaskCanvas.vue'
-import { DECISION } from './decision'
+import { DECISION, decisionPath } from './decision'
 import { useDecisionLayout } from './decision-view'
 import { archivedTaskIds } from './archive'
 import { aggregateTasks, dependenciesFor, edgeId, hasExecutionDeadlock, isComplete } from './graph'
@@ -65,7 +65,7 @@ const visibleError = computed(() => dismissedError.value ? '' : state.error)
 const busy = ref(false)
 const canvas = ref<InstanceType<typeof TaskCanvas>>()
 const dialog = ref<HTMLDialogElement>()
-const mode = ref<'tree' | 'rename' | 'pick' | 'add-request' | 'remove-node' | 'delete-tree' | ''>('')
+const mode = ref<'tree' | 'rename' | 'pick' | 'add-request' | 'remove-node' | 'delete-tree' | 'matrix-help' | ''>('')
 const name = ref('')
 const search = ref('')
 const results = ref<TaskDocument[]>([])
@@ -86,6 +86,17 @@ const hiddenBlocked = computed(() => matrixFilter.value === 'executable' &&
 const matrixError = computed(() => decisionView.value ? matrix.scoring.value.error : '')
 const ownScore = computed(() => decisionView.value ? matrix.own.value.get(selected.value) : undefined)
 const recommendation = computed(() => decisionView.value && matrixMode.value === 'action' ? matrix.scoring.value.decisions?.get(selected.value) : undefined)
+const pathsOpen = ref(false)
+const sourcePaths = computed(() => {
+  const scores = matrix.scoring.value.decisions
+  const result = recommendation.value
+  if (!scores || !result) return []
+  const shared = result.importanceSource === result.deadlineSource
+  const paths = []
+  if (result.importanceSource) paths.push({ label: shared ? '重要性与截止' : '重要性', ids: decisionPath(scores, selected.value, 'importance') })
+  if (result.deadlineSource && !shared) paths.push({ label: '截止', ids: decisionPath(scores, selected.value, 'deadline') })
+  return paths
+})
 const memberTree = computed(() => {
   if (!allScope.value || tree.value?.nodes.some(node => node.docId === selected.value)) return tree.value
   return state.workspace.trees.find(item => item.nodes.some(node => node.docId === selected.value))
@@ -173,6 +184,12 @@ function selectNode(id: string) {
   expanded.value = []
 }
 function clearFocusOnEscape(event: KeyboardEvent) {
+  if (mode.value === 'matrix-help') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeDialog()
+    return
+  }
   if (mode.value || editingTree.value) return
   if (treeMenu.value?.open) {
     event.preventDefault()
@@ -547,6 +564,7 @@ function confirmRemoval() {
                 <button class="tt-menu-action" :aria-pressed="showDone" @click="showDone = !showDone">显示已完成<span v-if="showDone">✓</span></button>
                 <button class="tt-menu-action" :aria-pressed="showArchive" @click="showArchive = !showArchive">显示已归档<span v-if="showArchive">✓</span></button>
               </div>
+              <button class="tt-menu-action" :disabled="busy" @click="canvasCommand(() => openDialog('matrix-help'))">如何读图<span aria-hidden="true">?</span></button>
             </template>
             <template v-else>
               <div class="tt-tool-label">整理画布</div>
@@ -625,14 +643,23 @@ function confirmRemoval() {
                 <section v-if="decisionView && ownScore" class="tt-score">
                   <div><small>重要性</small><strong>{{ (matrixMode === 'raw' ? ownScore.base : recommendation?.importance)?.toFixed(2) ?? '—' }}</strong></div>
                   <div><small :class="{ 'tt-danger': cardData.overdue.has(selected) }">{{ recommendation?.deadlineSource ? '下游截止' : '自身截止' }} · {{ timeLeft(selected) }}</small><strong>{{ dateText(matrixMode === 'raw' ? ownScore.ownDeadline : recommendation?.deadline, true) || '未设置' }}</strong></div>
-                  <details v-if="recommendation && (recommendation.importanceSource || recommendation.deadlineSource || recommendation.reachBonus)">
+                  <details v-if="recommendation">
                     <summary>为什么在这里</summary>
-                    <p>自身重要性 {{ ownScore.base ?? '未设置' }} · 自身截止 {{ dateText(ownScore.ownDeadline, true) || '未设置' }}</p>
+                    <p>自身评级 {{ doc.attributes?.importance ?? '未设置' }}<template v-if="ownScore.base">（{{ ownScore.base }} 分）</template> · 自身截止 {{ dateText(ownScore.ownDeadline, true) || '未设置' }}</p>
                     <p v-if="recommendation.weight">最高档 {{ recommendation.highest }} + 影响加分 {{ recommendation.reachBonus.toFixed(2) }}。已评级的硬后续共 {{ recommendation.downstreamCount }} 项，去重权重 {{ recommendation.weight }}。</p>
                     <p v-if="recommendation.weight">按原始高 / 中 / 低分别计 {{ DECISION.weights.高 }} / {{ DECISION.weights.中 }} / {{ DECISION.weights.低 }}，权重达到 {{ DECISION.K }} 时获得一半档内加分。</p>
+                    <p v-if="!recommendation.weight && !recommendation.deadlineSource">没有影响坐标的硬后续，沿用自身属性。</p>
                     <p v-if="recommendation.deadlineSource">取最早的下游截止，未扣除执行耗时。</p>
                     <button v-if="recommendation.importanceSource" class="tt-link" @click="open(recommendation.importanceSource)">重要性来源：{{ titleOf(recommendation.importanceSource) }} ↗</button>
                     <button v-if="recommendation.deadlineSource" class="tt-link" @click="open(recommendation.deadlineSource)">截止来源：{{ titleOf(recommendation.deadlineSource) }} ↗</button>
+                    <details v-if="recommendation.importanceSource || recommendation.deadlineSource" class="tt-source-paths"
+                      @toggle="pathsOpen = ($event.target as HTMLDetailsElement).open">
+                      <summary>查看传播路径</summary>
+                      <template v-if="pathsOpen">
+                        <p v-for="path in sourcePaths" :key="path.label"><b>{{ path.label }}</b> · {{ path.ids.map(titleOf).join(' → ') }}</p>
+                        <p>箭头指向硬后续。同一来源只展示一条路径，不重复计分。</p>
+                      </template>
+                    </details>
                   </details>
                 </section>
                 <h3>状态</h3>
@@ -705,13 +732,19 @@ function confirmRemoval() {
     <dialog ref="dialog" class="tt-dialog" aria-labelledby="tt-dialog-heading"
       @cancel.prevent="!busy && closeDialog()">
       <header>
-        <h2 id="tt-dialog-heading">{{ mode === 'tree' ? '新建任务树' : mode === 'rename' ? '重命名任务树' :
+        <h2 id="tt-dialog-heading">{{ mode === 'matrix-help' ? '如何读图' : mode === 'tree' ? '新建任务树' : mode === 'rename' ? '重命名任务树' :
           mode === 'remove-node' ? '移除任务节点' : mode === 'delete-tree' ? '删除任务树' :
           mode === 'add-request' ? '选择任务树' : replacement ? '替换文档' : '添加文档' }}</h2>
         <button class="tt-btn tt-icon-btn" aria-label="关闭" :disabled="busy" @click="closeDialog()">×</button>
       </header>
       <p v-if="dialogError" role="alert" class="tt-alert">{{ dialogError }}</p>
-      <form v-if="mode === 'tree' || mode === 'rename'" @submit.prevent="saveTree">
+      <section v-if="mode === 'matrix-help'" class="tt-matrix-help">
+        <p><b>↑ 越高越重要</b> · {{ DECISION.importanceBoundary }} 分及以上在上半区，未评级单列在下方。</p>
+        <p><b>→ 越右越紧迫</b> · 距截止不超过 {{ DECISION.urgencyBoundaryHours }} 小时（含逾期）在右半区，无截止单列在左侧。</p>
+        <p>「原始」看自己填的值。「建议」取自身和未完成硬后续中的最高评级、最早截止，再按影响范围加分。软依赖只提醒，原始字段不变。</p>
+        <a class="tt-link" href="https://github.com/xfzz7/siyuan-tasktree/blob/92345b7f89ad89a29b6b5a8a50b738e98f5f3832/docs/v1.2-decision-matrix.md" target="_blank" rel="noopener noreferrer">详细规则与示例 ↗</a>
+      </section>
+      <form v-else-if="mode === 'tree' || mode === 'rename'" @submit.prevent="saveTree">
         <label class="tt-field">任务树名称<input data-focus v-model="name" required maxlength="100" /></label>
         <button class="tt-btn tt-primary" :disabled="busy" type="submit">保存</button>
       </form>

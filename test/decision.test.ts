@@ -185,3 +185,22 @@ test('fork bit 31 and subsequent batches agree with independent graph searches',
     assert.equal(d.deadline, all.map(t => t.deadline).filter(v => v !== undefined).sort((a,b) => a-b)[0])
   }
 })
+
+test('source paths reuse the winning hard edges; ties, completion and unlinking cannot leave stale hops', async () => {
+  const { decisionPath } = await import('../src/decision.ts')
+  const tasks = [{ id: 'a', importance: '低' as const }, { id: 'b' }, { id: 'c', deadline: 1 },
+    { id: 'd', importance: '高' as const, deadline: 2 }]
+  const edges = ['ac', 'cd', 'ab', 'bd'].map(([source, target]) => ({ source, target, kind: 'hard' as const }))
+  const result = calculateDecisions(tasks, [...edges, { source: 'a', target: 'd', kind: 'soft' }])
+  assert.deepEqual(decisionPath(result, 'a', 'importance'), ['a', 'b', 'd'])
+  assert.deepEqual(decisionPath(result, 'a', 'deadline'), ['a', 'c'])
+  assert.equal(result.get('a')!.weight, 1)
+  assert.deepEqual(calculateDecisions(tasks, edges.reverse()), result)
+  const finished = calculateDecisions(tasks.map(t => ({ ...t, finished: t.id === 'b' })), edges)
+  assert.deepEqual(decisionPath(finished, 'a', 'importance'), ['a', 'c', 'd'])
+  const unlinked = calculateDecisions(tasks, edges.filter(e => e.source !== 'a'))
+  assert.deepEqual(decisionPath(unlinked, 'a', 'importance'), [])
+  assert.equal(unlinked.get('a')!.importance, 20)
+  assert.deepEqual(decisionPath(unlinked, 'a', 'deadline'), [])
+  assert.equal(unlinked.get('a')!.deadline, undefined)
+})

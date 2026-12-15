@@ -370,8 +370,11 @@
 .tt-tool-chevron { font-size: 14px; color: var(--tt-muted); }
 .tt-tool-more { width: 47px; padding: 0; }
 .tt-tool-panel { position: absolute; top: calc(100% + 8px); right: 0; width: min(252px, calc(100cqw - 26px));
+  max-height: calc(100vh - 88px); overflow-y: auto;
   display: grid; gap: 3px; padding: 8px; border-radius: 11px; border: 1px solid var(--tt-rule);
   background: var(--tt-panel); box-shadow: 0 10px 30px var(--tt-shadow); }
+.tt-matrix-help { display: grid; gap: 12px; font-size: 14px; line-height: 1.6; }
+.tt-matrix-help .tt-link { justify-self: start; padding: 0; }
 .tt-layout-panel { width: 136px; }
 .tt-tool-label { padding: 4px 8px; color: var(--tt-muted); font-size: 11px; font-weight: 650; }
 .tt-tool-panel .tt-menu-action { display: flex; align-items: center; justify-content: space-between; min-height: 33px; }
@@ -412,9 +415,11 @@
   margin-top: 12px; border-radius: 8px; background: var(--tt-side); }
 .tt-score div small { display: block; color: var(--tt-muted); }
 .tt-score strong { font-size: 14px; font-variant-numeric: tabular-nums; }
-.tt-score details { grid-column: 1 / -1; color: var(--tt-muted); font-size: 12px; }
+.tt-score details { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; line-height: 1.55; color: var(--tt-muted); font-size: 12px; }
 .tt-score summary { cursor: pointer; }
-.tt-score .tt-link { display: block; text-align: left; }
+.tt-score .tt-link { display: block; max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.tt-score details p, .tt-source-paths { margin-top: 6px; }
+.tt-source-paths summary { color: var(--tt-selected-ink); }
 .tt-link { border: 0; border-radius: 4px; padding: 2px 3px; color: var(--tt-selected-ink); background: none; cursor: pointer; }
 .tt-detail { position: absolute; right: 14px; top: 77px; bottom: 16px; width: min(290px, calc(100% - 28px));
   border: 1px solid var(--tt-rule); border-radius: 12px; box-shadow: 0 10px 28px var(--tt-shadow); z-index: 3; }

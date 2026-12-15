@@ -10,6 +10,7 @@ export interface DecisionTask { id: string; importance?: keyof typeof DECISION.i
 export interface DecisionEdge { source: string; target: string; kind: 'hard' | 'soft' }
 export interface DecisionResult {
   highest?: number; weight: number; base?: number; importance?: number; ownDeadline?: number; deadline?: number
+  importanceVia?: string; deadlineVia?: string
   importanceSource?: string; deadlineSource?: string; downstreamCount: number; directCount: number; reachBonus: number
 }
 
@@ -52,6 +53,11 @@ function forkTotals(order: string[], next: Map<string, Set<string>>, tasks: Map<
   return totals
 }
 
+// For equal values prefer self, then the lowest source ID and next-hop ID.
+function preferSource(source: string, via: string, current?: string, currentVia?: string) {
+  return current !== undefined && (source < current || (source === current && currentVia !== undefined && via < currentVia))
+}
+
 /** Evaluate the active hard DAG. Scores and provenance are independent of display filters. */
 export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[]): Map<string, DecisionResult> {
   const byId = new Map(tasks.map(t => [t.id, t]))
@@ -74,6 +80,7 @@ export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[])
     const ownDeadline = Number.isFinite(task.deadline) ? task.deadline : undefined
     let deadline = ownDeadline, highest: number | undefined = base
     let importanceSource: string | undefined, deadlineSource: string | undefined
+    let importanceVia: string | undefined, deadlineVia: string | undefined
     const fork = totals.get(id)
     let downstreamCount = fork?.count ?? 0, weight = fork?.weight ?? 0
     const children = next.get(id)
@@ -82,14 +89,16 @@ export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[])
       const source = d.importanceSource ?? child
       const dueSource = d.deadlineSource ?? child
       if (d.highest !== undefined && (highest === undefined || d.highest > highest ||
-        (d.highest === highest && importanceSource && source < importanceSource))) {
+        (d.highest === highest && preferSource(source, child, importanceSource, importanceVia)))) {
         highest = d.highest
         importanceSource = source
+        importanceVia = child
       }
       if (d.deadline !== undefined && (deadline === undefined || d.deadline < deadline ||
-        (d.deadline === deadline && deadlineSource && dueSource < deadlineSource))) {
+        (d.deadline === deadline && preferSource(dueSource, child, deadlineSource, deadlineVia)))) {
         deadline = d.deadline
         deadlineSource = dueSource
+        deadlineVia = child
       }
       if (children?.size === 1) {
         downstreamCount = d.downstreamCount
@@ -106,9 +115,18 @@ export function calculateDecisions(tasks: DecisionTask[], edges: DecisionEdge[])
     const reachBonus = highest === undefined ? 0 : (ceiling - highest) * weight / (weight + DECISION.K)
     const importance = highest === undefined ? undefined : highest + reachBonus
     result.set(id, { base, highest, importance, ownDeadline, deadline, importanceSource, deadlineSource,
-      downstreamCount, weight, directCount: children?.size ?? 0, reachBonus })
+      importanceVia, deadlineVia, downstreamCount, weight, directCount: children?.size ?? 0, reachBonus })
   }
   return result
+}
+
+// Store one hop per winning source, not full paths for the whole graph.
+export function decisionPath(scores: ReadonlyMap<string, DecisionResult>, from: string, axis: 'importance' | 'deadline'): string[] {
+  const via = axis === 'importance' ? 'importanceVia' : 'deadlineVia'
+  const path = [from]
+  // Scores come from the validated DAG. Walk iteratively, including on long chains.
+  for (let id = scores.get(from)?.[via]; id; id = scores.get(id)?.[via]) path.push(id)
+  return path.length > 1 ? path : []
 }
 
 /** Stable time coordinates: 72 hours is 0.5; earlier deadlines lie to the right. */
