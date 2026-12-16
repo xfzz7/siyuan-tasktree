@@ -4,6 +4,8 @@ import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, remo
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { executionByTree } from './execution'
+import { initialPlacement } from './initial-placement'
+import { projectCanvas, type Box } from './canvas-projection'
 import { layoutGraph } from './layout'
 import { archivedTaskIds, withoutArchived } from './archive'
 import type { TaskAttributes } from './task-attributes'
@@ -318,6 +320,39 @@ export function createWorkspace(storage: Persistence) {
     captureView(active)
   }
 
+  // This is a view operation after a successful native write. The projected tree
+  // now includes the actual descendants, dimensions and inherited visual parents.
+  function placeAddedRoot(treeId: string, id: string, previous: ReadonlySet<string>, area: Box, showArchived: boolean) {
+    const tree = viewTree(treeId)
+    const visual = showArchived ? tree : withoutArchived(tree, archivedTaskIds(tree, key =>
+      state.documents[key]?.missing ? undefined : state.documents[key]?.status))
+    const projection = projectCanvas(visual)
+    const box = projection.boxes.get(id)
+    if (!box || previous.has(id) || projection.parent.has(id)) return
+    const descendants = [id]
+    for (let i = 0; i < descendants.length; i++) descendants.push(...(projection.children.get(descendants[i]) ?? []))
+    // An existing explicit descendant belongs to the user's hand-placed layout.
+    if (descendants.some(key => previous.has(key))) return
+    const obstacles = projection.visible.filter(n => n.docId !== id && !projection.parent.has(n.docId))
+      .map(n => projection.boxes.get(n.docId)!)
+    const target = initialPlacement(area, box, obstacles)
+    const dx = target.x - box.x, dy = target.y - box.y
+    const view = views.get(treeId) ?? { positions: {} as Record<string, Point> }
+    // Leave auto-projected children auto-projected; only translate saved points.
+    // Capture just this insertion so a refresh cannot reset it to the AV row index.
+    const group = new Set(descendants)
+    for (const node of tree.nodes) {
+      if (!group.has(node.docId) || (node.automatic && !tree.childPositions?.[node.docId])) continue
+      node.x += dx; node.y += dy
+      const point = { x: node.x, y: node.y }
+      view.positions[node.docId] = point
+      if (node.automatic) tree.childPositions![node.docId] = point
+    }
+    delete tree.layout
+    views.set(treeId, { ...view, childPositions: tree.childPositions, layout: undefined })
+    return { ...box, ...target }
+  }
+
   async function addDocument(treeId: string, id: string, point?: Point, replacement?: string) {
     const [doc] = await readDocuments([id])
     if (!doc) throw new Error('找不到这篇思源文档。')
@@ -333,8 +368,7 @@ export function createWorkspace(storage: Persistence) {
         if (!subtree.has(id)) throw new Error('找不到这篇思源文档，请刷新后重试。')
         tree.excluded = tree.excluded.filter(item => !subtree.has(item))
       }
-      const existing = tree.nodes.at(-1)
-      const position = point ?? { x: existing?.x ?? 0, y: existing ? existing.y + 108 : 0 }
+      const position = point ?? { x: 0, y: 0 }
       tree.nodes.push({ docId: id, title: doc.title, ...position })
     })
   }
@@ -412,7 +446,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

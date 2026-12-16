@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
 import { dependencyLookup, edgeId, isComplete } from './graph'
+import { visibleRegion, revealPan } from './initial-placement'
+import type { Box } from './canvas-projection'
 import { projectCanvas } from './canvas-projection'
 import type { Point, TaskAggregate, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
@@ -63,6 +65,7 @@ const zoomLevel = ref(1)
 const viewports = new Map<string, Viewport>()
 const layoutKey = computed(() => props.matrix ? `matrix:${props.matrixKey}` : `tree:${props.tree.id}`)
 let changingLayout = false
+onBeforeUnmount(() => { flow = undefined })
 watch(layoutKey, async (key, previous, onCleanup) => {
   if (!flow) return
   if (!changingLayout) viewports.set(previous, flow.getViewport())
@@ -286,7 +289,26 @@ async function zoom(direction: 'in' | 'out') {
   const changed = await (direction === 'in' ? flow.zoomIn() : flow.zoomOut())
   if (changed) saveViewport(flow.getViewport())
 }
-defineExpose({ fit })
+async function insertionArea(treeId: string, stored?: Viewport) {
+  await nextTick()
+  // A tree switch restores its own camera on the next animation frame.
+  while (flow && changingLayout && props.tree.id === treeId && !props.matrix) {
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  }
+  const size = flow?.vueFlowRef.value?.getBoundingClientRect()
+  if (!size?.width || !size.height) return
+  const view = !props.matrix && props.tree.id === treeId ? flow!.getViewport() : stored
+  return visibleRegion(size, view ?? { x: 0, y: 0, zoom: 1 })
+}
+function revealAdded(treeId: string, box: Box) {
+  if (!flow || props.matrix || changingLayout || props.tree.id !== treeId) return
+  const size = flow.vueFlowRef.value?.getBoundingClientRect()
+  if (!size?.width || !size.height) return
+  const view = flow.getViewport()
+  const delta = revealPan(visibleRegion(size, view), box, view.zoom)
+  if (delta.x || delta.y) return flow.setViewport({ ...view, x: view.x + delta.x, y: view.y + delta.y })
+}
+defineExpose({ fit, insertionArea, revealAdded })
 </script>
 
 <template>

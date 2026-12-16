@@ -45,6 +45,7 @@ function canvasCommand(task: () => void) {
   task()
 }
 const selected = ref('')
+const focusOnly = ref(false)
 const selectedEdge = ref('')
 const treeMenu = ref<HTMLDetailsElement>()
 const editingTree = ref('')
@@ -185,7 +186,8 @@ function finishRename() {
   void run(() => props.model.editTree(id, item => { item.name = title }))
 }
 
-function selectNode(id: string) {
+function selectNode(id: string, withoutDetail = false) {
+  focusOnly.value = withoutDetail
   selected.value = id
   selectedEdge.value = ''
   expanded.value = []
@@ -233,14 +235,20 @@ watch(() => state.workspace.trees, trees => {
   if (selectedEdge.value && !edge.value) selectEdge('')
 }, { immediate: true })
 
+let initializingView: Promise<void> | undefined
 watch(() => [treeId.value, tree.value?.nodes.length ?? 0] as const, async ([id, count]) => {
   if (!id || !count) return
-  try {
+  const run = async () => {
     if (await props.model.initializeView(id)) {
       await nextTick()
       if (treeId.value === id && !decisionView.value) await canvas.value?.fit()
     }
-  } catch (error) { notice.value = message(error) }
+  }
+  // Do not replace an in-flight initial layout with an already-initialized no-op.
+  const pending = Promise.all([initializingView, run()]).then(() => {})
+  initializingView = pending
+  try { await pending } catch (error) { notice.value = message(error) }
+  finally { if (initializingView === pending) initializingView = undefined }
 }, { flush: 'post', immediate: true })
 
 // A document menu can open a brand-new workbench. Wait for the dialog ref:
@@ -363,16 +371,22 @@ function saveTree() {
 }
 
 async function addFromPicker(id: string, targetId = treeId.value) {
-  const countBefore = state.workspace.trees.find(item => item.id === targetId)?.nodes.length ?? 0
+  const previous = new Set(state.workspace.trees.find(t => t.id === targetId)?.nodes.map(n => n.docId))
+  const isNew = !replacement.value && !previous.has(id)
   await props.model.addDocument(targetId, id, undefined, replacement.value || undefined)
   selectTree(targetId)
-  selectNode(id)
+  // Keep the new card focused, without covering it with the detail sheet.
+  selectNode(id, isNew && !decisionView.value)
   requested.value = ''
   closeDialog()
-  if ((tree.value?.nodes.length ?? 0) > countBefore + 1) {
-    await nextTick()
-    void canvas.value?.fit()
-  }
+  if (!isNew) return
+  await nextTick()
+  await initializingView
+  if (treeId.value !== targetId || !tree.value) return
+  const area = await canvas.value?.insertionArea?.(targetId, tree.value.viewport)
+  if (!area || treeId.value !== targetId) return
+  const placed = props.model.placeAddedRoot(targetId, id, previous, area, showArchived.value)
+  if (placed && !decisionView.value) await canvas.value?.revealAdded(targetId, placed)
 }
 function pickDocument(id: string, targetId = treeId.value) {
   void run(() => addFromPicker(id, targetId), true)
@@ -648,7 +662,7 @@ function confirmRemoval() {
               <button v-else-if="!showArchive && cardData.archived.size" class="tt-btn" @click="showArchive = true">显示已归档</button>
             </div>
           </div>
-          <aside class="tt-detail" v-if="member || edge || expanded.length" aria-label="任务与依赖详情">
+          <aside class="tt-detail" v-if="(member && !focusOnly) || edge || expanded.length" aria-label="任务与依赖详情">
             <button class="tt-btn tt-icon-btn tt-close" aria-label="关闭详情" @click="selectNode('')">×</button>
             <template v-if="expanded.length">
               <h2>{{ expanded.length }} 个相邻任务</h2>

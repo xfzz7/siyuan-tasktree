@@ -232,3 +232,33 @@ test('a dialog cannot silently change from detach to final deletion', async t =>
   await model.removeNode('one','a')
   strictEqual(writes,1)
 })
+
+test('placing a new tree root uses visible boxes, not archived/last rows, and survives native refresh', async () => {
+  const ids = ['aaaaaaa', 'bbbbbbb', 'ccccccc', 'ddddddd'].map(s => '20261209000000-' + s)
+  const [old, far, archived, fresh] = ids
+  const treeData = () => ({ id: 'tree', name: 'Tree', nodes: ids.map((docId,i) =>
+    ({ docId, title: docId, x: 0, y: i * 108 })), edges: [{ source: old, target: far, kind: 'soft' }] })
+  const model = createWorkspace({ async load() { return { version: 1, trees: [treeData()] } }, async sync() {} })
+  const fn = globalThis.fetch
+  globalThis.fetch = (async (_url, opts) => {
+    const stmt = JSON.parse(String(opts?.body)).stmt
+    return Response.json({ code: 0, data: stmt.includes('b.id IN') ? ids.map(id =>
+      ({ id, content: id, hpath: '/'+id, box: 'test', path: '/'+id+'.sy' })) : [] })
+  }) as typeof fetch
+  try {
+    await model.refresh()
+    await model.moveNode('tree', old, { x: -500, y: -500 })
+    await model.moveNode('tree', far, { x: 4800, y: 2000 })
+    await model.moveNode('tree', archived, { x: 104, y: 119 })
+    model.state.documents[archived].status = 'archived'
+    const area = { x: 0, y: 0, width: 400, height: 300 }
+    const existing = new Set([old, far, archived])
+    deepStrictEqual(model.placeAddedRoot('tree', fresh, existing, area, false),
+      { x: 104, y: 119, width: 192, height: 62 })
+    strictEqual(model.placeAddedRoot('tree', far, existing, area, false), undefined)
+    await model.refresh()
+    const tree = model.state.workspace.trees[0]
+    deepStrictEqual(tree.nodes.map(n => [n.x,n.y]), [[-500,-500],[4800,2000],[104,119],[104,119]])
+    deepStrictEqual(tree.edges, treeData().edges)
+  } finally { globalThis.fetch = fn }
+})
