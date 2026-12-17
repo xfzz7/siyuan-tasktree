@@ -19,11 +19,13 @@
     "zh-CN": "TaskTree 任务树"
   },
   "description": {
-    "default": "以思源文档为节点的任务依赖画布。"
+    "default": "Trace importance and urgency through subtasks and dependencies in SiYuan.",
+    "zh-CN": "根据任务组成和依赖关系计算重要性与紧迫性，在四象限中追溯下一步行动的依据。"
   },
   "icon": "icon.png",
   "preview": "preview.jpg",
   "readme": {
-    "default": "README.md"
+    "default": "README_en_US.md",
+    "zh-CN": "README.md"
   }
 }
