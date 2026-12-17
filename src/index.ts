@@ -11,6 +11,9 @@ import { createWorkspace } from './workspace'
 
 const tabType = 'workbench'
 const icon = 'iconTaskTreeBranch'
+const editable = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
+const overlay = 'dialog[open], .b3-dialog--open, [role="dialog"][aria-modal="true"]'
+type ArrangeView = { canArrange: () => boolean; layout: () => void }
 
 export default class TaskTreePlugin extends Plugin {
   private model?: ReturnType<typeof createWorkspace>
@@ -20,6 +23,9 @@ export default class TaskTreePlugin extends Plugin {
   private lastBackgroundRefresh = 0
   private mobileDialog?: Dialog
   private readonly mobile = ['mobile', 'browser-mobile'].includes(getFrontend())
+  private readonly arrangeViews = new Map<Element, ArrangeView>()
+  private shortcutEvent?: KeyboardEvent
+  private shortcutEventTimer?: number
   private workbenchTab?: Awaited<ReturnType<typeof openTab>>
 
   onload() {
@@ -38,16 +44,29 @@ export default class TaskTreePlugin extends Plugin {
       type: tabType,
       init() {
         plugin.workbenchTab = this.tab
-        plugin.mount(this.element, createApp(Workbench, {
+        const view = plugin.mount(this.element, createApp(Workbench, {
           model, selection: plugin.selection, openDocument: plugin.openDocument,
         }))
+        plugin.arrangeViews.set(this.element, view as unknown as ArrangeView)
         void model.refresh()
       },
       destroy() {
+        plugin.arrangeViews.delete(this.element)
         if (plugin.workbenchTab === this.tab) plugin.workbenchTab = undefined
         plugin.unmount(this.element)
       },
     })
+    if (!this.mobile) {
+      const english = 'Auto arrange'
+      const title = window.siyuan.config?.lang?.startsWith('zh') ? '自动排列' : english
+      this.addCommand({
+        langKey: 'autoArrangeCanvas', langText: title, hotkey: '',
+        when: ({ source }) => source === 'shortcut' && !!this.activeArrangeView(),
+        // Keep the legacy callback for supported hosts that don't implement when.
+        callback: () => this.activeArrangeView()?.layout(),
+      })
+      window.addEventListener('keydown', this.captureShortcutEvent, true)
+    }
     if (!this.mobile) this.addDock({
       type: 'trees',
       data: {},
@@ -61,6 +80,7 @@ export default class TaskTreePlugin extends Plugin {
     this.eventBus.on('open-menu-doctree', this.onDocTree)
     this.eventBus.on('click-editortitleicon', this.onEditorTitle)
     this.eventBus.on('ws-main', this.onKernelEvent)
+    this.startRefresh()
     // Enabling a plugin after the layout is already ready must also initialize
     // its database; onLayoutReady is not guaranteed to run in that case.
     void model.refresh()
@@ -69,10 +89,15 @@ export default class TaskTreePlugin extends Plugin {
   onLayoutReady() {
     if (!this.model) return
     void this.model.refresh()
+    this.startRefresh()
+  }
+
+  private startRefresh() {
+    if (this.timer !== undefined) return
     window.addEventListener('focus', this.refresh)
     this.timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      if (this.mounts.size || Date.now() - this.lastBackgroundRefresh >= 60000) {
+      if (this.workbenchTab || this.mobileDialog || Date.now() - this.lastBackgroundRefresh >= 60000) {
         this.lastBackgroundRefresh = Date.now()
         this.refresh()
       }
@@ -84,13 +109,45 @@ export default class TaskTreePlugin extends Plugin {
   }
 
   onunload() {
+    this.model?.dispose()
+    this.model = undefined
     this.mobileDialog?.destroy()
+    window.removeEventListener('keydown', this.captureShortcutEvent, true)
+    window.clearTimeout(this.shortcutEventTimer)
+    this.shortcutEvent = undefined
+    this.arrangeViews.clear()
     window.removeEventListener('focus', this.refresh)
     window.clearInterval(this.timer)
+    this.timer = undefined
     this.eventBus.off('open-menu-doctree', this.onDocTree)
     this.eventBus.off('click-editortitleicon', this.onEditorTitle)
     this.eventBus.off('ws-main', this.onKernelEvent)
     for (const element of this.mounts.keys()) this.unmount(element)
+  }
+
+  // SiYuan resolves and invokes commands within the keydown dispatch, but its
+  // command context omits KeyboardEvent (including repeat and IME state).
+  // Observe only: no shortcut matching or cancellation outside SiYuan.
+  private captureShortcutEvent = (event: KeyboardEvent) => {
+    this.shortcutEvent = event
+    // Trusted key events can flush microtasks between capture and bubbling.
+    window.clearTimeout(this.shortcutEventTimer)
+    this.shortcutEventTimer = window.setTimeout(() => { this.shortcutEvent = undefined }, 0)
+  }
+
+  private activeArrangeView() {
+    const event = this.shortcutEvent
+    if (!event || event.repeat || event.isComposing || event.keyCode === 229 ||
+      !document.hasFocus() || window.siyuan.config?.readonly) return
+    if (event.target instanceof Element && event.target.closest(editable + ', ' + overlay)) return
+    const focus = document.activeElement
+    if (focus?.closest(editable + ', ' + overlay)) return
+    if ([...document.querySelectorAll<HTMLElement>(overlay)].some(dialog => dialog.getClientRects().length)) return
+    for (const [element, view] of this.arrangeViews) {
+      if (!element.isConnected || !element.getClientRects().length || !element.closest('.layout__wnd--active')) continue
+      if (focus && focus !== document.body && !element.contains(focus)) continue
+      if (view.canArrange()) return view
+    }
   }
 
   private refresh = () => { void this.model?.refresh() }
@@ -130,6 +187,7 @@ export default class TaskTreePlugin extends Plugin {
 
   private openDocument = (id: string) => {
     if (this.mobile) {
+      // Opening a document closes the view, not the plugin's shared workspace.
       this.mobileDialog?.destroy()
       openMobileFileById(this.app, id)
       return
@@ -151,8 +209,9 @@ export default class TaskTreePlugin extends Plugin {
 
   private mount(element: Element, app: VueApp) {
     this.unmount(element)
-    app.mount(element)
+    const instance = app.mount(element)
     this.mounts.set(element, app)
+    return instance
   }
 
   private unmount(element: Element) {

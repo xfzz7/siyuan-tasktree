@@ -43,8 +43,6 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
   if (!schema.taskFields?.board) throw new Error('任务字段尚未就绪。')
   if (!schema.defaultViews) {
     const db = await readDatabase(schema.tasks)
-    const conflict = db.views.find(view => Object.values(names).includes(view.name as typeof names[keyof typeof names]))
-    if (conflict) throw new Error(`已存在同名视图「${conflict.name}」；为保护用户配置，请先重命名后重试。`)
     const table = db.views.length === 1 ? db.views[0] : undefined
     const filterLeaves = (filters: any[]): any[] => filters.flatMap(filter => filter.filters?.length ? filterLeaves(filter.filters) : filter.column ? [filter] : [])
     if (table?.table && ['表格', 'Table'].includes(table.name) && table.pageSize === 50 && !table.hideAttrViewName && !table.sorts?.length && !table.group && !filterLeaves(table.filters ?? []).length &&
@@ -58,7 +56,7 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
     } }
     await saveSchema(schema)
   }
-  const client = Object.values(schema.defaultViews!).some(item => !item.done) ? await viewClient() : undefined
+  let client: Awaited<ReturnType<typeof viewClient>> | undefined
   try {
     for (const kind of ['board', 'list', 'calendar'] as const) {
       const entry = schema.defaultViews![kind]
@@ -75,6 +73,19 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
         continue
       }
       if (!view) {
+        const matches = db.views.filter(candidate => candidate.name === names[kind])
+        if (matches.length) {
+          // Older builds can leave a usable default view without its marker.
+          // Record an unambiguous, compatible view as already configured. Never
+          // edit it based on its name, wipe its options or switch the active view.
+          if (matches.length === 1 && matches[0].type === layouts[kind]) {
+            schema = { ...schema, defaultViews: { ...schema.defaultViews!, [kind]: { id: matches[0].id, done: true } } }
+            await saveSchema(schema)
+          }
+          // An ambiguous or incompatible name must not block other defaults.
+          continue
+        }
+        client ??= await viewClient()
         const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: schema.tasks.blockID })
         const active = attrs['custom-sy-av-view'] || db.views[0]?.id
         if (!active) throw new Error('无法确认任务清单当前视图。')
@@ -103,24 +114,25 @@ export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
         created = true
       }
       if (view.type !== layouts[kind]) throw new Error(`原生视图「${names[kind]}」布局已改变，已保留用户配置。`)
+      client ??= await viewClient()
       const args = { id: schema.tasks.avID, blockID: schema.tasks.blockID, viewID: entry.id }
-      let info = await client!.call({ action: 'view_get', ...args })
+      let info = await client.call({ action: 'view_get', ...args })
       if (kind === 'board') {
         // New kanban views choose the first select by default. Respect any
         // other field a user chose while initialization was interrupted.
         if ((created || !info.group?.field) && info.group?.field !== schema.tasks.status) {
-          info = await client!.call({ action: 'view_group_set', ...args, revision: info.revision, group: { field: schema.tasks.status } })
+          info = await client.call({ action: 'view_group_set', ...args, revision: info.revision, group: { field: schema.tasks.status } })
         }
       } else if (kind === 'list') {
         const leaves = (filters: any[]): any[] => filters.flatMap(filter => filter.filters?.length ? leaves(filter.filters) : filter.column ? [filter] : [])
         if (!leaves(info.filters ?? []).length) {
-          info = await client!.call({ action: 'view_filters_set', ...args, revision: info.revision, filters: [
+          info = await client.call({ action: 'view_filters_set', ...args, revision: info.revision, filters: [
             { column: fields.execution, operator: '=', value: { type: 'select', mSelect: [{ content: '可执行' }] } },
             { column: fields.composite, operator: '=', value: { type: 'checkbox', checkbox: { checked: false } } },
           ] })
         }
         if (!info.sorts?.length) {
-          info = await client!.call({ action: 'view_sorts_set', ...args, revision: info.revision, sorts: [
+          info = await client.call({ action: 'view_sorts_set', ...args, revision: info.revision, sorts: [
             { column: fields.urgency, order: 'ASC' }, { column: fields.importance, order: 'ASC' }, { column: fields.due, order: 'ASC' },
           ] })
         }

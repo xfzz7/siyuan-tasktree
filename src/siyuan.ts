@@ -69,9 +69,24 @@ export function searchDocuments(term: string) {
 
 export async function readDocuments(ids: string[], legacy = false) {
   const unique = [...new Set(ids)]
+  // Some kernels cap SQL result rows below LIMIT. Retry only outstanding
+  // identities. A repeated or unrelated row is not evidence of progress.
+  async function readBatch(batch: string[]) {
+    const pending = new Set(batch)
+    const documents: IndexedDocument[] = []
+    while (pending.size) {
+      const page = await queryDocuments(`b.id IN (${[...pending].map(quote).join(',')}) LIMIT 250`, legacy)
+      if (!page.length) break
+      for (const doc of page) {
+        if (!pending.delete(doc.id)) throw new Error('思源文档查询返回了重复或意外的文档。')
+        documents.push(doc)
+      }
+    }
+    return documents
+  }
   const pages: Promise<IndexedDocument[]>[] = []
   for (let start = 0; start < unique.length; start += 250) {
-    pages.push(queryDocuments(`b.id IN (${unique.slice(start, start + 250).map(quote).join(',')}) LIMIT 250`, legacy))
+    pages.push(readBatch(unique.slice(start, start + 250)))
   }
   return (await Promise.all(pages)).flat()
 }
@@ -121,8 +136,11 @@ export async function readTreeDocuments(rootIds: string[], legacy = false) {
     while (true) {
       const page = await queryDocuments(`(${region}) AND b.id > ${quote(cursor)} ORDER BY b.id LIMIT 250`, legacy)
       if (!page.length) break
-      for (const document of page) documents.set(document.id, document)
-      cursor = page.at(-1)!.id
+      for (const document of page) {
+        if (!document.id || document.id <= cursor) throw new Error('思源子文档分页顺序异常，已暂停同步。')
+        documents.set(document.id, document)
+        cursor = document.id
+      }
     }
   }
   return documents

@@ -59,3 +59,15 @@ test('existing v1.1 schemas gain a board field without changing other IDs', asyn
   for (const key of Object.keys(original).filter(key => key !== 'board')) assert.equal(upgraded.taskFields[key], original[key])
   assert.ok(upgraded.taskFields.board)
 })
+
+test('explicit and effective relations may not share one AV key', async () => {
+  const { parseSchema } = await import(pathToFileURL(join(dir, 'schema.mjs')).href)
+  let n = 0
+  const address = () => '20261209000000-' + String(++n).padStart(7,'0')
+  const fields = (...names:string[]) => Object.fromEntries(['avID','blockID',...names].map(name => [name,address()]))
+  const schema = { version:1, docID:address(), ready:true, trees:fields('legacyID'),
+    tasks:fields('document','status','explicit','effective'), edges:fields('tree','source','target','kind','origin','effective','status') }
+  assert.doesNotThrow(()=>parseSchema(schema.docID, JSON.stringify(schema)))
+  schema.tasks.effective = schema.tasks.explicit
+  assert.throws(()=>parseSchema(schema.docID,JSON.stringify(schema)), /重复地址/)
+})

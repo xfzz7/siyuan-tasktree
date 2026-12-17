@@ -1,4 +1,8 @@
-export type TaskStatus = 'todo' | 'doing' | 'done'
+import { topologicalOrder } from './topology.ts'
+
+export type TaskStatus = 'todo' | 'doing' | 'done' | 'archived'
+
+export const isComplete = (status?: TaskStatus) => status === 'done' || status === 'archived'
 export type DependencyKind = 'soft' | 'hard'
 export type Point = { x: number; y: number }
 export type Viewport = Point & { zoom: number }
@@ -40,10 +44,13 @@ export interface TaskTree {
   childPositions?: Record<string, Point>
   // Keys are parent:child, independent of the dependency arrow.
   childKinds?: Record<string, DependencyKind>
+  // Runtime only: do not store these document IDs in the native schema.
   excluded?: string[]
   // Last known hierarchy for unavailable automatic documents; never treated as live document data.
   missingDocuments?: TaskDocument[]
   hiddenEdgeCount?: number
+  // Suppression is visual only. A cycle must not unlock a task.
+  hiddenHard?: Dependency[]
   layout?: { key: string; routes: Record<string, Point[]> }
 }
 
@@ -63,63 +70,110 @@ export interface TaskAggregate {
   composite: boolean
 }
 
-// The caller supplies the global set of valid task documents, not a canvas
-// projection. The nearest valid task ancestor is its composition parent.
-export function aggregateTasks(documents: Record<string, TaskDocument>): Record<string, TaskAggregate> {
-  const children = new Map<string, string[]>()
-  for (const doc of Object.values(documents)) {
-    const parent = [...(doc.ancestors ?? [])].reverse().find(id => id !== doc.id && documents[id])
-    if (parent) children.set(parent, [...(children.get(parent) ?? []), doc.id])
+// Use membership projections before presentation filters such as folding and
+// archive. A retained native row alone is not a composition relationship.
+export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: readonly TaskTree[]): Record<string, TaskAggregate> {
+  const children = new Map<string, Set<string>>()
+  const parents = new Map<string, string>()
+  let sharedDescendants = false
+  function addChild(parent: string, child: string) {
+    if (parent === child || !documents[parent] || !documents[child]) return
+    const existingParent = parents.get(child)
+    if (existingParent && existingParent !== parent) sharedDescendants = true
+    parents.set(child, parent)
+    const nested = children.get(parent) ?? new Set<string>()
+    nested.add(child)
+    children.set(parent, nested)
+  }
+  if (trees) {
+    for (const tree of trees) for (const { source, target } of tree.composition ?? []) addChild(target, source)
+  } else {
+    for (const doc of Object.values(documents)) {
+      const parent = [...(doc.ancestors ?? [])].reverse().find(id => id !== doc.id && documents[id])
+      if (parent) addChild(parent, doc.id)
+    }
   }
   const result: Record<string, TaskAggregate> = {}
-  const visiting = new Set<string>()
-  function calculate(id: string): TaskAggregate {
-    if (result[id]) return result[id]
-    // Malformed document hierarchy must not cause an infinite recursion.
-    if (visiting.has(id)) throw new Error('任务文档层级包含循环。')
-    visiting.add(id)
-    const nested = children.get(id) ?? []
+  const order = topologicalOrder(Object.keys(documents), children)
+  if (!order) throw new Error('任务文档层级包含循环。')
+  const uniqueLeaves = new Map<string, Set<string>>()
+  for (const id of order.reverse()) {
+    const nested = children.get(id)
     let total = 0, done = 0, doing = 0
-    if (nested.length) {
+    if (nested?.size) {
+      // Different trees can connect the same leaf both through an intermediate
+      // task and directly to an ancestor. Count that document only once.
+      const leaves = sharedDescendants ? new Set<string>() : undefined
       for (const child of nested) {
-        const value = calculate(child)
-        total += value.total
-        done += value.done
-        doing += value.doing
+        const value = result[child]
+        if (leaves) {
+          for (const leaf of uniqueLeaves.get(child)!) leaves.add(leaf)
+        } else {
+          total += value.total
+          done += value.done
+          doing += value.doing
+        }
+      }
+      if (leaves) {
+        uniqueLeaves.set(id, leaves)
+        total = leaves.size
+        for (const leaf of leaves) {
+          done += Number(!documents[leaf].missing && isComplete(documents[leaf].status))
+          doing += Number(!documents[leaf].missing && documents[leaf].status === 'doing')
+        }
       }
     } else {
+      if (sharedDescendants) uniqueLeaves.set(id, new Set([id]))
       total = 1
-      done = Number(!documents[id].missing && documents[id].status === 'done')
+      done = Number(!documents[id].missing && isComplete(documents[id].status))
       doing = Number(!documents[id].missing && documents[id].status === 'doing')
     }
-    visiting.delete(id)
     const status: TaskStatus = done === total ? 'done' : done || doing ? 'doing' : 'todo'
-    return result[id] = { total, done, doing, percent: total ? done / total * 100 : 0, status, composite: nested.length > 0 }
+    result[id] = { total, done, doing, percent: total ? done / total * 100 : 0, status, composite: !!nested?.size }
   }
-  for (const id of Object.keys(documents)) calculate(id)
   return result
 }
 
 export function dependenciesFor(tree: TaskTree, target: string, documents: Record<string, TaskDocument>, summaries?: Record<string, TaskAggregate>) {
-  if (!tree.edges.length && !tree.unresolvedHard?.length) return { hard: [], soft: [] }
-  const targets = new Set([target])
+  return dependencyLookup(tree, summaries ?? aggregateTasks(documents))(target)
+}
+
+export function constraintEdges(tree: TaskTree) {
+  return tree.hiddenHard?.length ? [...tree.edges, ...tree.hiddenHard] : tree.edges
+}
+
+/** Build once per execution snapshot. Keep original edge order for inherited constraints. */
+export function dependencyLookup(tree: TaskTree, aggregate: Record<string, TaskAggregate>) {
+  const edges = constraintEdges(tree)
+  if (!edges.length && !tree.unresolvedHard?.length) return () => ({ hard: [], soft: [] })
   const parents = new Map<string, string[]>()
-  for (const edge of tree.composition ?? []) parents.set(edge.source, [...(parents.get(edge.source) ?? []), edge.target])
-  const pendingTargets = [target]
-  while (pendingTargets.length) {
-    for (const parent of parents.get(pendingTargets.pop()!) ?? []) if (!targets.has(parent)) {
-      targets.add(parent)
-      pendingTargets.push(parent)
-    }
+  for (const edge of tree.composition ?? []) {
+    if (!parents.has(edge.source)) parents.set(edge.source, [])
+    parents.get(edge.source)!.push(edge.target)
   }
-  const aggregate = summaries ?? aggregateTasks(documents)
-  const pending = tree.edges.filter(edge => targets.has(edge.target) && aggregate[edge.source]?.status !== 'done')
+  const incoming = new Map<string, number[]>()
+  edges.forEach((edge, index) => {
+    if (aggregate[edge.source]?.status === 'done') return
+    if (!incoming.has(edge.target)) incoming.set(edge.target, [])
+    incoming.get(edge.target)!.push(index)
+  })
   const members = new Set(tree.nodes.map(node => node.docId))
-  const unresolved: Dependency[] = (tree.unresolvedHard ?? []).filter(edge => !edge.target || !members.has(edge.target) || targets.has(edge.target))
-    .map(edge => ({ source: `未确认依赖 ${edge.id}`, target: edge.target ?? target, kind: 'hard' }))
-  return {
-    hard: [...pending.filter(edge => edge.kind === 'hard'), ...unresolved],
-    soft: pending.filter(edge => edge.kind === 'soft'),
+  return (target: string) => {
+    const targets = new Set([target])
+    const indices: number[] = []
+    for (const id of targets) {
+      for (const parent of parents.get(id) ?? []) targets.add(parent)
+      for (const index of incoming.get(id) ?? []) indices.push(index)
+    }
+    if (targets.size > 1) indices.sort((a, b) => a - b)
+    const pending = indices.map(index => edges[index])
+    const unresolved: Dependency[] = (tree.unresolvedHard ?? [])
+      .filter(edge => !edge.target || !members.has(edge.target) || targets.has(edge.target))
+      .map(edge => ({ source: `未确认依赖 ${edge.id}`, target: edge.target ?? target, kind: 'hard' }))
+    return {
+      hard: [...pending.filter(edge => edge.kind === 'hard'), ...unresolved],
+      soft: pending.filter(edge => edge.kind === 'soft'),
+    }
   }
 }
 
@@ -155,10 +209,10 @@ export function addDependency(tree: TaskTree, edge: Dependency) {
   if (![source, target].every(id => tree.nodes.some(node => node.docId === id))) {
     throw new Error('连线两端必须是当前任务树中的节点。')
   }
-  if (tree.edges.some(existing => edgeId(existing) === edgeId(edge))) {
+  if (constraintEdges(tree).some(existing => edgeId(existing) === edgeId(edge))) {
     throw new Error('这条依赖已存在。')
   }
-  if (reaches(adjacency(tree.edges), target, source)) throw new Error('这条连线会形成循环依赖。')
+  if (reaches(adjacency(constraintEdges(tree)), target, source)) throw new Error('这条连线会形成循环依赖。')
   if (edge.kind === 'hard' && wouldCreateExecutionDeadlock(tree, edge)) {
     throw new Error('这条硬依赖与任务组成关系共同形成执行死锁，请调整依赖或任务层级。')
   }
@@ -170,33 +224,41 @@ export function addDependency(tree: TaskTree, edge: Dependency) {
 // detect cycles that are invisible in the explicit dependency graph.
 function effectiveDependencies(tree: TaskTree, edges: Dependency[]): Dependency[] {
   const children = new Map<string, string[]>()
-  for (const edge of tree.composition ?? []) children.set(edge.target, [...(children.get(edge.target) ?? []), edge.source])
-  function leaves(id: string, seen = new Set<string>()): string[] {
-    if (seen.has(id)) return [id]
-    const next = children.get(id)
-    if (!next?.length) return [id]
-    const path = new Set(seen).add(id)
-    return next.flatMap(child => leaves(child, path))
+  for (const edge of tree.composition ?? []) {
+    if (!children.has(edge.target)) children.set(edge.target, [])
+    children.get(edge.target)!.push(edge.source)
+  }
+  function leaves(id: string) {
+    if (!children.has(id)) return [id]
+    const pending = new Set([id])
+    const result: string[] = []
+    for (const key of pending) {
+      const nested = children.get(key)
+      if (!nested) result.push(key)
+      else for (const child of nested) pending.add(child)
+    }
+    return result
   }
   const effective: Dependency[] = []
   for (const edge of edges) if (edge.kind === 'hard') {
-    for (const source of leaves(edge.source)) for (const target of leaves(edge.target)) {
+    const targets = leaves(edge.target)
+    for (const source of leaves(edge.source)) for (const target of targets) {
       effective.push({ source, target, kind: 'hard' })
     }
   }
   return effective
 }
 
-export function hasExecutionDeadlock(tree: TaskTree, edges: Dependency[] = tree.edges): boolean {
+export function hasExecutionDeadlock(tree: TaskTree, edges: Dependency[] = constraintEdges(tree)): boolean {
   const effective = effectiveDependencies(tree, edges)
   const successors = adjacency(effective)
-  return effective.some(edge => reaches(successors, edge.target, edge.source))
+  return !topologicalOrder(successors.keys(), successors)
 }
 
 export function wouldCreateExecutionDeadlock(tree: TaskTree, edge: Dependency): boolean {
   if (edge.kind !== 'hard') return false
   const added = effectiveDependencies(tree, [edge])
-  const successors = adjacency([...effectiveDependencies(tree, tree.edges), ...added])
+  const successors = adjacency([...effectiveDependencies(tree, constraintEdges(tree)), ...added])
   return added.some(item => reaches(successors, item.target, item.source))
 }
 
@@ -207,6 +269,7 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
   const candidates = [...documents, ...(tree.missingDocuments ?? []).filter(doc => !liveIds.has(doc.id))]
   const descendants = candidates.filter(doc => doc.ancestors?.some(id => roots.has(id)))
     .sort((a, b) => a.ancestors!.length - b.ancestors!.length || a.id.localeCompare(b.id))
+  const nextSiblingY = new Map<string, number>()
   const locations = new Set(tree.nodes.map(({ x, y }) => `${x}:${y}`))
   for (const doc of descendants) {
     const position = tree.childPositions?.[doc.id]
@@ -221,8 +284,9 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
     if (!members.has(doc.id)) {
       const saved = tree.childPositions?.[doc.id]
       const x = saved?.x ?? parent.x - 276
-      let y = saved?.y ?? parent.y
+      let y = saved?.y ?? nextSiblingY.get(parent.docId) ?? parent.y
       while (!saved && locations.has(`${x}:${y}`)) y += 108
+      if (!saved) nextSiblingY.set(parent.docId, y + 108)
       const position = { x, y }
       locations.add(`${position.x}:${position.y}`)
       members.set(doc.id, { docId: doc.id, title: doc.title, ...position, automatic: true })
@@ -244,24 +308,30 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
     if (parentId) composition.push({ source: doc.id, target: parentId })
   }
 
-  const successors = adjacency(edges)
-  const projectedEdges = new Set(edges.map(edgeId))
+  const overrides = new Set(edges.map(edgeId))
+  const manual = tree.edges.filter(edge => !overrides.has(edgeId(edge)) && members.has(edge.source) && members.has(edge.target))
+  const hiddenHard: Dependency[] = []
   let hiddenEdgeCount = 0
-  for (const edge of tree.edges) {
+  // The normal DAG path is linear even if the native rows arrive in reverse.
+  // In a malformed graph, hide cycle-closing lines deterministically. Never
+  // drop a hard constraint just because the renderer cannot show its line.
+  const cyclic = manual.length && !topologicalOrder(members.keys(), adjacency([...edges, ...manual]))
+  const successors = cyclic ? adjacency(edges) : undefined
+  if (cyclic) manual.sort((a,b) => Number(b.kind === 'hard') - Number(a.kind === 'hard') || edgeId(a).localeCompare(edgeId(b)))
+  for (const edge of manual) {
     const { source, target } = edge
-    // Legacy overrides took precedence over matching manual edges. Keep both
-    // stored records, but project only the override while the hierarchy exists.
-    if (projectedEdges.has(edgeId(edge)) || !members.has(source) || !members.has(target)) continue
-    if (reaches(successors, target, source)) {
-      hiddenEdgeCount++
-      continue
+    if (successors) {
+      if (reaches(successors, target, source)) {
+        hiddenEdgeCount++
+        if (edge.kind === 'hard') hiddenHard.push({ ...edge })
+        continue
+      }
+      if (!successors.has(source)) successors.set(source, [])
+      successors.get(source)!.push(target)
     }
-    const next = successors.get(source) ?? []
-    next.push(target)
-    successors.set(source, next)
     edges.push({ ...edge })
   }
-  const projected = { ...tree, nodes: [...members.values()], edges, composition, hiddenEdgeCount }
+  const projected = { ...tree, nodes: [...members.values()], edges, composition, hiddenEdgeCount, hiddenHard }
   if (projected.layout?.key !== layoutKey(projected)) delete projected.layout
   return projected
 }
@@ -283,6 +353,9 @@ export function saveNodePosition(tree: TaskTree, id: string, point: Point) {
 export function removeMember(tree: TaskTree, docId: string) {
   tree.nodes = tree.nodes.filter(node => node.docId !== docId)
   tree.edges = tree.edges.filter(edge => edge.source !== docId && edge.target !== docId)
+  if (tree.childKinds) for (const key of Object.keys(tree.childKinds)) {
+    if (key.split(':').includes(docId)) delete tree.childKinds[key]
+  }
 }
 
 // Keep the node position and manual dependencies, without merging into an existing projected node.
@@ -373,5 +446,5 @@ export function parseWorkspace(raw: unknown): Workspace {
 // Progress is a per-tree summary of immediate children, independent of the parent's own status.
 export function childProgress(tree: TaskTree, id: string, documents: Record<string, TaskDocument>) {
   const children = (tree.composition ?? []).filter(edge => edge.target === id)
-  return { total: children.length, done: children.filter(edge => documents[edge.source]?.status === 'done').length }
+  return { total: children.length, done: children.filter(edge => isComplete(documents[edge.source]?.status)).length }
 }

@@ -77,6 +77,34 @@ try {
     av = await database(); assert.equal(av.keyValues.find(field => field.key.id === schema.taskFields.board).values.find(value => value.blockID === boardCell.blockID).mSelect[0].content, '被阻塞')
     await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'removeAttrViewView', ...schema.tasks, id: schema.defaultViews.list.id }, { action: 'setAttrViewViewName', ...schema.tasks, id: schema.defaultViews.board.id, data: '我的看板' }] }] })
     await storage.load(); av = await database(); assert.equal(av.views.some(view => view.id === schema.defaultViews.list.id), false); assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).name, '我的看板')
+    if (process.env.TASKTREE_TEST_LEGACY_VIEW === '1') {
+      // Simulate a previous TaskTree build that already created a board,
+      // while its newer default-view metadata is not present in this workspace.
+      const boardId = schema.defaultViews.board.id
+      const tx = (doOperations) => api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations }] })
+      await tx([
+        { action: 'setAttrViewViewName', ...schema.tasks, id: boardId, data: '执行看板' },
+        { action: 'removeAttrViewView', ...schema.tasks, id: schema.defaultViews.calendar.id },
+        { action: 'setAttrViewBlockView', ...schema.tasks, id: boardId },
+      ])
+      const oldBoard = structuredClone((await database()).views.find(view => view.id === boardId))
+      const config = JSON.parse((await api('attr/getBlockAttrs', { id: schema.docID }))['custom-tasktree-databases'])
+      delete config.defaultViews
+      await api('attr/setBlockAttrs', { id: schema.docID, attrs: { 'custom-tasktree-databases': JSON.stringify(config) } })
+      const upgraded = avWorkspace('siyuan-tasktree')
+      await upgraded.load()
+      const current = JSON.parse((await api('attr/getBlockAttrs', { id: schema.docID }))['custom-tasktree-databases'])
+      assert.deepEqual(current.defaultViews.board, { id: boardId, done: true })
+      assert.equal((await api('attr/getBlockAttrs', { id: schema.tasks.blockID }))['custom-sy-av-view'], boardId)
+      const newViews = (await database()).views
+      assert.deepEqual(newViews.find(view => view.id === boardId), oldBoard, 'existing board is unchanged')
+      assert.equal(newViews.filter(view => view.name === '执行看板').length, 1)
+      assert.equal(newViews.filter(view => view.name === '下一步行动').length, 1)
+      assert.equal(newViews.filter(view => view.name === '任务计划').length, 1)
+      await upgraded.load()
+      assert.equal((await database()).views.length, newViews.length)
+      console.log('PASS legacy board retained unchanged and selected; remaining default views configured without duplicates')
+    }
     console.log('PASS native views: empty initialization, layouts, filters, sorting, calendar, field visibility, derived drag correction, user deletion and rename')
   }
 } finally { await rm(directory, { recursive: true, force: true }) }

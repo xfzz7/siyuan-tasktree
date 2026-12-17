@@ -23,5 +23,79 @@ let removed=await getRows();if(removed.some(x=>x.doc===child))throw Error('row n
 const loaded=await store.load();docs=await readTreeDocuments([root]);await store.sync(loaded,docs,false);let after=await getRows()
 assert.ok(after.some(x=>x.doc===child),'a directly removed automatic descendant is re-enrolled from the live document hierarchy')
 loaded.trees[0].excluded=[child];await store.sync(loaded,docs,true)
-const refreshed=await store.load();assert.ok(!withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'explicit per-tree exclusion survives reload')
-console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true}));await rm(temp,{recursive:true,force:true})
+assert.ok(!withSubtasks(loaded.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'live projection honors temporary exclusion')
+const settings = async () => JSON.parse((await api('attr/getBlockAttrs',{id:store.dashboardID()}))['custom-tasktree-databases'])
+assert.equal(Object.hasOwn(await settings(), 'excluded'),false,'temporary exclusion is not stored')
+await api('attr/setBlockAttrs',{id:store.dashboardID(),attrs:{'custom-tasktree-databases':JSON.stringify({...await settings(),excluded:{[loaded.trees[0].id]:[child]},testUnrelatedKey:true})}})
+const refreshed=await store.load()
+assert.ok(withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'durable state re-enrolls the live child')
+const checked=await settings()
+assert.equal(Object.hasOwn(checked, 'excluded'),false,'old exclusion key removed')
+assert.equal(checked.testUnrelatedKey,true,'unrelated configuration preserved')
+const original = refreshed.trees[0]
+const other = { ...original, id: '20261209000001-abcdefg', name: 'other' }
+refreshed.trees.push(other)
+await store.sync(refreshed,docs,true)
+await store.setStatus(child,'doing')
+await store.setAttribute(child,'importance','高')
+const taskID = (await getRows()).find(item=>item.doc===child)?.id
+assert.ok(taskID)
+const beforeRemoval = await store.load()
+beforeRemoval.trees[0].excluded = [child]
+await store.sync(beforeRemoval,await readTreeDocuments([root]),true)
+assert.equal((await getRows()).find(item=>item.doc===child)?.id,taskID,'another tree preserves the same task row')
+const stillDoing = await readTreeDocuments([root])
+await store.sync(beforeRemoval,stillDoing,false)
+assert.equal(stillDoing.get(child)?.status,'doing')
+assert.equal(stillDoing.get(child)?.attributes?.importance,'高')
+
+const lastRemoval = await store.load()
+lastRemoval.trees.forEach(tree=>{ tree.excluded = [child] })
+await store.sync(lastRemoval,await readTreeDocuments([root]),true)
+assert.ok(!(await getRows()).some(item=>item.doc===child),'last-tree removal deletes the task row')
+assert.ok((await readTreeDocuments([root])).has(child),'last-tree removal does not delete the native document')
+await store.sync(lastRemoval,await readTreeDocuments([root]),false)
+assert.ok(!(await getRows()).some(item=>item.doc===child),'refresh does not recreate an excluded task in this run')
+
+const reloaded = await store.load()
+const readmitted = await readTreeDocuments([root])
+await store.sync(reloaded,readmitted,false)
+const newID = (await getRows()).find(item=>item.doc===child)?.id
+assert.ok(newID && newID!==taskID,'fresh session creates a new row, not a restored row')
+assert.equal(readmitted.get(child)?.status,'todo')
+assert.equal(readmitted.get(child)?.attributes?.importance,undefined)
+// Two independent adapters, sharing only the real kernel. An old draft must
+// not overwrite a newer write, even when the edit is in another field.
+const concurrent = avWorkspace('siyuan-tasktree')
+await concurrent.load()
+await store.setAttribute(child, 'importance', '中')
+await store.setAttribute(child, 'duration', 35)
+await assert.rejects(concurrent.setStatus(child, 'doing'), /发生变化/)
+const fresh = await concurrent.load()
+const latest = await readTreeDocuments([root])
+await concurrent.sync(fresh, latest, false)
+assert.equal(latest.get(child).attributes.duration, 35)
+assert.equal(latest.get(child).attributes.importance, '中')
+assert.equal(latest.get(child).status, 'todo')
+
+const transport = globalThis.fetch
+const counts = {}
+let swallow = false
+globalThis.fetch = async (url, options) => {
+  counts[url] = (counts[url] ?? 0) + 1
+  if (swallow && url === '/api/transactions') return Response.json({code:0, data:null})
+  return transport(url, options)
+}
+try {
+  const snapshot = await concurrent.load()
+  const unchanged = await readTreeDocuments([root])
+  await concurrent.sync(snapshot, unchanged, false)
+  assert.equal(counts['/api/transactions'] ?? 0, 0, 'unchanged refresh should not write')
+  console.log('Stable refresh', counts)
+  swallow = true
+  await assert.rejects(concurrent.setAttribute(child,'duration',50), /未能确认/)
+  snapshot.trees[0].name = 'Uncommitted'
+  await assert.rejects(concurrent.sync(snapshot, unchanged, true), /未完整应用/)
+} finally { globalThis.fetch = transport }
+assert.notEqual((await concurrent.load()).trees[0].name, 'Uncommitted')
+console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true,noStoredExclusions:true,lastTreeRemoval:true}));await rm(temp,{recursive:true,force:true})

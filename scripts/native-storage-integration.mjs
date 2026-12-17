@@ -156,10 +156,22 @@ if(process.env.TASKTREE_TEST_REBIND==='1') {
 const observer=process.env.TASKTREE_TEST_DELETE_OFFLINE==='1' ? next.avWorkspace('siyuan-tasktree') : moved
 const [deletedRow]=await api('query/sql',{stmt:`SELECT box,path FROM blocks WHERE id='${doc}'`})
 await api('filetree/removeDoc',{notebook:deletedRow.box,path:deletedRow.path});await api('sqlite/flushTransaction')
-await observer.load()
+// SQL absence cannot certify deletion. Preserve the native edge, including a
+// user-rebound target, and protect the workspace against uncertain writes.
+const beforeLoad = (await api('av/getAttributeView', { id: schemaAfterUpgrade.edges.avID, blockID: schemaAfterUpgrade.edges.blockID })).av
+const beforeEdges = next.rows(beforeLoad)
+assert.equal(beforeEdges.size, 1)
+const protectedWorkspace = await observer.load()
+assert.ok(protectedWorkspace.readOnlyReason, 'unconfirmed endpoint must activate read-only protection')
 const movedAttrs=await api('attr/getBlockAttrs',{id:originalDashboard}),movedSchema=JSON.parse(movedAttrs['custom-tasktree-databases'])
 const {av:edgeDB}=await api('av/getAttributeView',{id:movedSchema.edges.avID,blockID:movedSchema.edges.blockID})
-assert.equal(next.rows(edgeDB).size,process.env.TASKTREE_TEST_REBIND==='1'?1:0,'rebound dependencies must be preserved; confirmed deleted endpoints should be cleaned')
+const afterEdges = next.rows(edgeDB)
+assert.deepEqual([...afterEdges.keys()], [...beforeEdges.keys()], 'uncertain edge must retain its native row ID')
+for (const [id, row] of beforeEdges) {
+  for (const key of [movedSchema.edges.source, movedSchema.edges.target]) {
+    assert.deepEqual(afterEdges.get(id).cells.get(key)?.relation, row.cells.get(key)?.relation, 'refresh must not rewrite endpoints')
+  }
+}
 // Destructive checks below run only after the disposable-workspace guard above.
 const dashboard=restarted.dashboardID()
 const attrs=await api('attr/getBlockAttrs',{id:dashboard})

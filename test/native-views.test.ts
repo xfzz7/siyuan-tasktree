@@ -11,8 +11,8 @@ after(() => rm(dir, { recursive: true, force: true }))
 await build({ entryPoints: ['src/native-views.ts'], outfile: join(dir, 'views.mjs'), bundle: true, platform: 'node', format: 'esm', logLevel: 'silent' })
 const { initializeDefaultViews } = await import(pathToFileURL(join(dir, 'views.mjs')).href)
 const schema = () => ({ docID: 'doc', tasks: { avID: 'av', blockID: 'block', status: 'status', effective: 'tree', document: 'document', explicit: 'explicit' }, taskFields: { importance: 'importance', scheduled: 'scheduled', due: 'due', duration: 'duration', execution: 'execution', blockers: 'blockers', urgency: 'urgency', composite: 'composite', board: 'board' } })
-function mock() {
-  let saved: any, failSort = true
+function mock(interruptSort = true) {
+  let saved: any, failSort = interruptSort
   const views: any[] = [{ id: 'table', name: '任务清单', type: 'table' }]
   const baseKeys = ['tree', 'importance', 'due', 'duration']
   globalThis.fetch = async (url, init) => {
@@ -61,12 +61,34 @@ test('interrupted setup resumes without duplicates; completed views respect dele
   assert.equal(board.name, '自定义看板')
 })
 
-test('existing same-name views are preserved rather than duplicated', async () => {
-  const fixture = mock()
-  fixture.views.push({ id: 'user-view', name: '下一步行动', type: 'list' })
-  await assert.rejects(initializeDefaultViews(schema()), /同名视图/)
-  assert.equal(fixture.views.length, 2)
-  assert.equal(fixture.views[1].id, 'user-view')
+test('reuse an old same-name board without changing any view configuration', async () => {
+  const fixture = mock(false)
+  const legacy = { id: 'legacy-board', name: '执行看板', type: 'kanban', group: { field: 'custom' },
+    kanban: { fields: [{ id: 'status', hidden: false }] }, sorts: [{ column: 'importance', order: 'DESC' }] }
+  fixture.views.push(structuredClone(legacy))
+  const result = await initializeDefaultViews(schema())
+  assert.deepEqual(result.defaultViews.board, { id: legacy.id, done: true })
+  assert.deepEqual(fixture.views.find(view => view.id === legacy.id), legacy)
+  assert.equal(fixture.views.length, 4)
+  await initializeDefaultViews(result)
+  assert.deepEqual(fixture.views.find(view => view.id === legacy.id), legacy)
+})
+
+test('an incompatible or ambiguous name does not block other defaults or create duplicates', async () => {
+  const fixture = mock(false)
+  const ambiguous = [
+    { id: 'wrong-board', name: '执行看板', type: 'table' },
+    { id: 'list-one', name: '下一步行动', type: 'list' },
+    { id: 'list-two', name: '下一步行动', type: 'list' },
+  ]
+  fixture.views.push(...structuredClone(ambiguous))
+  const result = await initializeDefaultViews(schema())
+  assert.equal(result.defaultViews.calendar.done, true)
+  assert.equal(result.defaultViews.board.done, false)
+  assert.equal(result.defaultViews.list.done, false)
+  assert.deepEqual(fixture.views.slice(1,4), ambiguous)
+  await initializeDefaultViews(result)
+  assert.equal(fixture.views.length, 5)
 })
 
 test('a view deleted after interrupted setup is not recreated', async () => {
