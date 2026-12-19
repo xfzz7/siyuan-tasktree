@@ -1,7 +1,9 @@
 import ELK from 'elkjs/lib/elk.bundled.js'
 import type { ElkNode } from 'elkjs/lib/elk-api.js'
 import { projectCanvas } from './canvas-projection.ts'
+import { cooperativeRoutes, dependencyPorts, detailedRouting, routeMetrics } from './compound-routing.ts'
 import type { TaskTree } from './graph'
+import { readingLanes } from './reading-lanes.ts'
 
 export const taskNodeSize = { width: 192, height: 62 }
 type Point = { x: number; y: number }
@@ -111,7 +113,49 @@ async function layoutComposition(tree: LayoutInput) {
     }
   }
   for (const id of roots) place(id, { x: 0, y: 0 })
-  return { positions, routes: {} as Record<string, Point[]> }
+  function canvas(at: Map<string, Point>) {
+    return projectCanvas({ ...input, nodes: input.nodes.map(node => ({ ...node, ...at.get(node.docId) })),
+      childPositions: Object.fromEntries(at) })
+  }
+  let view = canvas(positions)
+  const plan = async (canvas: typeof view) => await cooperativeRoutes(canvas,dependencyPorts(canvas)) ?? {}
+  let routes=await plan(view)
+  if (!detailedRouting(view)) return {positions,routes}
+  // Bounded post-layout refinement. ELK still owns layer/column ordering,
+  // composition packing and the unconstrained fallback for general graphs.
+  const rootsNow = view.visible.filter(node=>!view.parent.has(node.docId)).map(node=>node.docId)
+  const height = (state: typeof view) => Math.max(...rootsNow.map(id=>{
+    const b = state.boxes.get(id)!
+    return b.y+b.height
+  }))
+  const score = (metrics: ReturnType<typeof routeMetrics>) =>
+    metrics.falseJunctions*60+metrics.crossings*26+metrics.shared+metrics.near+metrics.shortApproach*2+metrics.bends
+  let baseline = routeMetrics(view,routes)
+  for (const lane of readingLanes(view).slice(0,4)) {
+    const trial = new Map(positions)
+    for (const [id,offset] of lane.shifts) {
+      const subtree=[id]
+      for (let i=0;i<subtree.length;i++) {
+        const child=subtree[i], point=positions.get(child)!
+        trial.set(child,{x:point.x,y:point.y+offset.y})
+        subtree.push(...(view.children.get(child) ?? []))
+      }
+    }
+    const next = canvas(trial)
+    if (height(next)>height(view)+120) continue
+    const overlap = rootsNow.some((id,index)=>rootsNow.slice(index+1).some(other=>{
+      const a=next.boxes.get(id)!, b=next.boxes.get(other)!
+      return a.x<b.x+b.width && b.x<a.x+a.width && a.y<b.y+b.height+10 && b.y<a.y+a.height+10
+    }))
+    if (overlap) continue
+    const nextRoutes=await plan(next), quality=routeMetrics(next,nextRoutes)
+    if (quality.missing>baseline.missing || quality.falseJunctions>baseline.falseJunctions ||
+        score(quality)>score(baseline)+lane.chain.length*18) continue
+    for (const [id,point] of trial) positions.set(id,point)
+    view=next; routes=nextRoutes; baseline=quality
+  }
+  return {positions,routes}
+
 }
 
 export async function layoutGraph(tree: LayoutInput) {

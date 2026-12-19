@@ -70,7 +70,7 @@ test('lays out composition as nested containers without creating composition rou
     nodes: ['a', 'b'].map(node), edges: [soft('a', 'b')], composition: [relation],
   })
   assert.equal(positions.size, 2)
-  assert.deepEqual(routes, {})
+  assert.ok(!('composition:a:b' in routes))
   assert.ok(positions.get('a')!.x > positions.get('b')!.x)
   assert.ok(positions.get('a')!.y > positions.get('b')!.y)
 })

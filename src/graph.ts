@@ -389,7 +389,7 @@ export function replaceMember(tree: TaskTree, graph: TaskTree, previousId: strin
 
 export function layoutKey(tree: TaskTree) {
   const positions = tree.nodes.map(({ docId, x, y }) => [docId, x, y])
-  return JSON.stringify(['composition-routes-v2', positions, tree.edges.map(edgeId), (tree.composition ?? []).map(edgeId)])
+  return JSON.stringify(['composition-routes-v3', positions, tree.edges.map(edgeId), (tree.composition ?? []).map(edgeId), tree.collapsed ?? []])
 }
 
 function isDictionary(value: unknown, valid: (entry: unknown) => boolean) {
