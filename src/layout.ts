@@ -1,6 +1,7 @@
 import ELK from 'elkjs/lib/elk.bundled.js'
 import type { ElkNode } from 'elkjs/lib/elk-api.js'
 import { projectCanvas } from './canvas-projection.ts'
+import { compoundRoutes } from './compound-routing.ts'
 import type { TaskTree } from './graph'
 
 export const taskNodeSize = { width: 192, height: 62 }
@@ -111,7 +112,9 @@ async function layoutComposition(tree: LayoutInput) {
     }
   }
   for (const id of roots) place(id, { x: 0, y: 0 })
-  return { positions, routes: {} as Record<string, Point[]> }
+  const arranged = { ...input, nodes: input.nodes.map(node => ({ ...node, ...positions.get(node.docId) })),
+    childPositions: Object.fromEntries(positions) }
+  return { positions, routes: compoundRoutes(projectCanvas(arranged)) }
 }
 
 export async function layoutGraph(tree: LayoutInput) {

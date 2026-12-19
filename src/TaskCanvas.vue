@@ -2,10 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
-import { dependencyLookup, edgeId, isComplete } from './graph'
+import { dependencyLookup, edgeId, isComplete, layoutKey as treeLayoutKey } from './graph'
 import { visibleRegion, revealPan } from './initial-placement'
 import type { Box } from './canvas-projection'
 import { projectCanvas } from './canvas-projection'
+import { compoundRoutes } from './compound-routing'
 import type { Point, TaskAggregate, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
@@ -163,6 +164,14 @@ watch([incomingNodes, dragging], ([next, active]) => {
   if (!active) nodes.value = next
 }, { immediate: true })
 
+// Derive from the rendered boxes, including archive filtering and collapsed proxy endpoints.
+const routes = computed(() => {
+  if (dragging.value) return undefined
+  const tree = visualTree.value
+  if (tree.layout && tree.layout.key === treeLayoutKey(tree)) return tree.layout.routes
+  return tree.composition?.length ? compoundRoutes(projection.value) : undefined
+})
+
 const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group => {
   const actual = props.tree.edges.find(edge => edgeId(edge) === group.ids[0])!
   const proxy = group.ids.length > 1 || group.ids[0] !== `${group.source}:${group.target}`
@@ -174,7 +183,7 @@ const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group =
   const direct = !!props.selected && (group.source === props.selected || group.target === props.selected)
   return {
     id: proxy ? `proxy:${group.source}:${group.target}` : group.ids[0], source: group.source, target: group.target, type: 'task',
-    data: { bends: !proxy && !dragging.value && !props.tree.composition?.length ? props.tree.layout?.routes[group.ids[0]] : undefined, title: proxy ? `折叠容器内的 ${group.ids.length} 条真实依赖：${group.ids.map(id => {
+    data: { bends: routes.value?.[group.source + ':' + group.target], title: proxy ? `折叠容器内的 ${group.ids.length} 条真实依赖：${group.ids.map(id => {
       const edge = props.tree.edges.find(item => edgeId(item) === id)!
       return `${props.documents[edge.source]?.title ?? edge.source} → ${props.documents[edge.target]?.title ?? edge.target}`
     }).join('；')}` : undefined, count: proxy ? group.ids.length : undefined },
