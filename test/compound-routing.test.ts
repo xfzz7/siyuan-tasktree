@@ -43,10 +43,13 @@ async function verify(tree: TaskTree) {
 test('#17: actual A→D route avoids P, B and C and stays distinct from C→D', async () => {
   const tree=graph('ACDPB',['AB','AC','AD','CD'],['BP'])
   const routes=await verify(tree)
-  const ad=routes['A:D'], cd=routes['C:D']
-  // Sharing only a short final port stub is fine; the shortcut must not
-  // approach the target on top of the branch for the entire last layer.
-  assert.ok(ad.some((p,i)=>i>0 && Math.abs(p.x-ad[i-1].x)>192 && !cd.some(q=>q.y===p.y)))
+  assert.deepEqual(routes['A:D'], [], 'the shortcut is an unobstructed horizontal backbone')
+  const result = await layoutGraph(tree)
+  const y = result.positions.get('A')!.y + 31
+  assert.equal(result.positions.get('D')!.y + 31, y)
+  assert.ok(result.positions.get('B')!.y + 62 < y && result.positions.get('C')!.y > y)
+  const cd = routes['C:D']
+  assert.ok(cd.at(-1)!.x >= result.positions.get('D')!.x - 20, 'short join into the shared target')
   tree.collapsed=['P']
   const folded=await verify(tree)
   assert.ok(folded['A:P'] && !folded['A:B'])
@@ -59,4 +62,14 @@ test('cross-group, inside-group and aggregated proxy routes use visible endpoint
   await verify(tree)
   tree.collapsed=['P','Q']
   assert.deepEqual(Object.keys(await verify(tree)),['P:Q'])
+})
+
+
+test('an occupied corridor never moves or expands unrelated containers to force alignment', async () => {
+  const tree = graph('ACDPBGHE', ['AB','AC','AD','CD','AE','ED','EG'], ['BP','HG'])
+  const first = await layoutGraph(tree)
+  assert.deepEqual(first, await layoutGraph(tree))
+  await verify(tree)
+  tree.collapsed = ['P','G']
+  await verify(tree)
 })

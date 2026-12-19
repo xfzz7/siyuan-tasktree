@@ -1,7 +1,7 @@
 import ELK from 'elkjs/lib/elk.bundled.js'
 import type { ElkNode } from 'elkjs/lib/elk-api.js'
 import { projectCanvas } from './canvas-projection.ts'
-import { compoundRoutes } from './compound-routing.ts'
+import { compoundRoutes, straightenShortcuts } from './compound-routing.ts'
 import type { TaskTree } from './graph'
 
 export const taskNodeSize = { width: 192, height: 62 }
@@ -112,9 +112,19 @@ async function layoutComposition(tree: LayoutInput) {
     }
   }
   for (const id of roots) place(id, { x: 0, y: 0 })
-  const arranged = { ...input, nodes: input.nodes.map(node => ({ ...node, ...positions.get(node.docId) })),
-    childPositions: Object.fromEntries(positions) }
-  return { positions, routes: compoundRoutes(projectCanvas(arranged)) }
+  function canvas(at: Map<string, Point>) {
+    return projectCanvas({ ...input, nodes: input.nodes.map(node => ({ ...node, ...at.get(node.docId) })),
+      childPositions: Object.fromEntries(at) })
+  }
+  const view = canvas(positions)
+  const routes = compoundRoutes(view)
+  const improved = straightenShortcuts(view, routes, moves => {
+    const next = canvas(new Map([...positions, ...moves]))
+    return { view: next, routes: compoundRoutes(next) }
+  })
+  if (!improved) return { positions, routes }
+  for (const [id, point] of improved.moves) positions.set(id, point)
+  return { positions, routes: improved.routes }
 }
 
 export async function layoutGraph(tree: LayoutInput) {
