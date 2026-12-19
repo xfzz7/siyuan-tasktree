@@ -23,7 +23,7 @@ const middle = (box: Box) => box.y + box.height / 2
 export type SharedPort = { inner: Point; outer: Point; edgeKeys: string[] }
 type DependencyPort = {
   source: Point; target: Point; sourceOffset: number; targetOffset: number
-  sharedSource?: SharedPort; bundledTarget?: SharedPort
+  sharedSource?: SharedPort; bundledTarget?: SharedPort; approach: number
 }
 
 export function dependencyPorts(view: ProjectedCanvas) {
@@ -31,7 +31,7 @@ export function dependencyPorts(view: ProjectedCanvas) {
   for (const edge of view.edgeGroups) {
     const from = view.boxes.get(edge.source)!, to = view.boxes.get(edge.target)!
     ports.set(edgeKey(edge), { source: { x: from.x + from.width, y: middle(from) },
-      target: { x: to.x, y: middle(to) }, sourceOffset: 0, targetOffset: 0 })
+      target: { x: to.x, y: middle(to) }, sourceOffset: 0, targetOffset: 0, approach: stub })
   }
   for (const side of ['source', 'target'] as const) {
     const peer = side === 'source' ? 'target' : 'source'
@@ -59,8 +59,12 @@ export function dependencyPorts(view: ProjectedCanvas) {
         continue
       }
       const dy = (edge: typeof edges[number]) => middle(view.boxes.get(edge[peer])!) - middle(box)
-      edges.sort((a,b) => dy(a) - dy(b) || compareKeys(edgeKey(a),edgeKey(b)))
-      const primary = edges.reduce((best, edge, i) => Math.abs(dy(edge)) < Math.abs(dy(edges[best])) ? i : best, 0)
+      const distance = (edge: typeof edges[number]) => Math.abs(box.x-view.boxes.get(edge[peer])!.x)
+      // For equal-height predecessors, leave the center to the nearby chain.
+      // The long bypass uses the upper slot rather than sharing its approach.
+      edges.sort((a,b) => dy(a) - dy(b) || distance(b)-distance(a) || compareKeys(edgeKey(a),edgeKey(b)))
+      const primary = edges.reduce((best, edge, i) => Math.abs(dy(edge)) < Math.abs(dy(edges[best])) ||
+        Math.abs(dy(edge))===Math.abs(dy(edges[best])) && distance(edge)<distance(edges[best]) ? i : best, 0)
       // Keep the straightest connection centered when the card has room. For
       // other small groups use the full available side.
       const step = 12
@@ -72,6 +76,7 @@ export function dependencyPorts(view: ProjectedCanvas) {
         const offset = (i-origin)*spacing
         port[side].y += offset
         port.targetOffset = offset
+        port.approach = edges.length===2 ? 28 : i===0 ? 50 : 40
       })
     }
   }
@@ -168,22 +173,33 @@ export function compoundRoutes(view: ProjectedCanvas) {
   const ports = dependencyPorts(view)
   const box = (id: string) => view.boxes.get(id)!
   const span = (e: {source:string;target:string}) => Math.abs(box(e.target).x - box(e.source).x)
-  // Give long shortcuts a track before local branches reserve one.
-  for (const {source,target} of [...view.edgeGroups].sort((a,b) => span(b)-span(a) || compareKeys(edgeKey(a),edgeKey(b)))) {
+  const axial = (e: {source:string;target:string}) => {
+    const {source,target} = ports.get(edgeKey(e))!
+    return Math.abs(source.y-target.y)<0.05 && source.x<target.x
+  }
+  // Give adjacent, naturally aligned tasks the unobstructed axis first.
+  // Long detours must route around that axis instead of turning it into a bypass.
+  for (const {source,target} of [...view.edgeGroups].sort((a,b) =>
+    Number(axial(b))-Number(axial(a)) || (axial(a) ? span(a)-span(b) : span(b)-span(a)) || compareKeys(edgeKey(a),edgeKey(b)))) {
     const allowed = new Set<string>()
     for (const id of [source,target]) {
       let p = view.parent.get(id)
       while (p && !allowed.has(p)) { allowed.add(p); p = view.parent.get(p) }
     }
-    const { source: start, target: end, sharedSource, bundledTarget } = ports.get(edgeKey({source,target}))!
+    const { source: start, target: end, sharedSource, bundledTarget, approach } = ports.get(edgeKey({source,target}))!
     // A container enclosing a real endpoint may be crossed. Other containers
     // are solid: their children are already protected by their outer border.
     const obstacleIds = view.visible.filter(({docId}) => !allowed.has(docId) &&
       (!view.parent.has(docId) || allowed.has(view.parent.get(docId)!)))
     const exit = sharedSource?.outer ?? {x:start.x+stub, y:start.y}
-    const entry = bundledTarget?.outer ?? {x:end.x-stub, y:end.y}
-    if (obstacleIds.some(({docId}) => docId !== source && docId !== target &&
-        (crosses(start,exit,box(docId)) || crosses(entry,end,box(docId))))) continue
+    const clearLead = (a: Point,b: Point) => !obstacleIds.some(({docId}) => docId !== source && docId !== target &&
+        crosses(a,b,box(docId)))
+    const gap = end.x-start.x
+    // Prefer a readable straight run into distinct arrows, but don't demand
+    // space a manually compressed/backward layout doesn't actually have.
+    const distance = Math.max(stub, Math.min(approach, gap-(exit.x-start.x)-10))
+    const entry = bundledTarget?.outer ?? [distance,stub].map(x=>({x:end.x-x,y:end.y})).find(p=>clearLead(p,end))
+    if (!entry || !clearLead(start,exit) || !clearLead(entry,end)) continue
     const obstacles = obstacleIds.map(({docId}) => {
       const r = box(docId)
       return {x:r.x-clearance,y:r.y-clearance,width:r.width+2*clearance,height:r.height+2*clearance}
@@ -235,9 +251,9 @@ export function dependencyCrossingGaps(ports: ReturnType<typeof dependencyPorts>
 
 // Score the same orthogonal segments the canvas will use. Endpoint junctions
 // are not crossings, and a short shared port lead is normal in a fan-out/in.
-function routeMetrics(view: ProjectedCanvas, routes: Routes) {
+export function routeMetrics(view: ProjectedCanvas, routes: Routes) {
   const drawn: {source: string; target: string; segments: Segment[]}[] = []
-  let missing = 0, bends = 0, crossings = 0, shared = 0
+  let missing = 0, bends = 0, crossings = 0, shared = 0, near = 0, falseJunctions = 0, shortApproach = 0
   const between = (n: number, a: number, b: number) => n > Math.min(a,b) && n < Math.max(a,b)
   const ports = dependencyPorts(view)
   for (const {source,target} of view.edgeGroups) {
@@ -254,73 +270,29 @@ function routeMetrics(view: ProjectedCanvas, routes: Routes) {
       else segments.push([a,b])
     }
     bends += Math.max(0,segments.length-1)
+    const last = segments.at(-1)
+    const minimum = ports.get(edgeKey({source,target}))!.approach
+    if (minimum>stub) shortApproach += Math.max(0,minimum-(last ? length(...last) : 0))
     for (const previous of drawn) {
       for (const [a,b] of segments) for (const [u,v] of previous.segments) {
-        if (a.x===b.x && u.x===v.x && a.x===u.x) shared += overlap(a.y,b.y,u.y,v.y)
-        else if (a.y===b.y && u.y===v.y && a.y===u.y) {
-          const span = overlap(a.x,b.x,u.x,v.x)
-          shared += previous.source===source && a.x===path[0].x && u.x===path[0].x ||
-            previous.target===target && b.x===path.at(-1)!.x && v.x===path.at(-1)!.x
-            ? Math.max(0,span-stub) : span
-        } else if (a.x===b.x && u.y===v.y && between(a.x,u.x,v.x) && between(u.y,a.y,b.y) ||
-          a.y===b.y && u.x===v.x && between(u.x,a.x,b.x) && between(a.y,u.y,v.y)) crossings++
+        const av=a.x===b.x, uv=u.x===v.x
+        if (av===uv) {
+          const distance = av ? Math.abs(a.x-u.x) : Math.abs(a.y-u.y)
+          const span = av ? overlap(a.y,b.y,u.y,v.y) : overlap(a.x,b.x,u.x,v.x)
+          const intended = !av && (previous.source===source && a.x===path[0].x && u.x===path[0].x ||
+            previous.target===target && b.x===path.at(-1)!.x && v.x===path.at(-1)!.x)
+          if (!distance) shared += intended ? Math.max(0,span-24) : span
+          else if (distance<10) near += span*(10-distance)/10
+        } else {
+          const [p,q,r,s] = av ? [a,b,u,v] : [u,v,a,b]
+          const xInside = between(p.x,r.x,s.x), yInside = between(r.y,p.y,q.y)
+          if (xInside && yInside) crossings++
+          else if (previous.source!==source && previous.target!==target &&
+              (xInside && (r.y===p.y || r.y===q.y) || yInside && (p.x===r.x || p.x===s.x))) falseJunctions++
+        }
       }
     }
     drawn.push({source,target,segments})
   }
-  return {missing,bends,crossings,shared}
-}
-
-/**
- * Try opening a backbone only when a direct top-level task edge bypasses a
- * visible intermediate task (A→D and A→C→D). Reuse a corridor already in
- * ELK's layout rather than spreading all layers or pulling nested boxes apart.
- */
-export function straightenShortcuts(view: ProjectedCanvas, base: Routes,
-  trial: (moves: Map<string, Point>) => { view: ProjectedCanvas; routes: Routes }) {
-  // Bound the optional refinement on large trees. Collision-aware routing
-  // remains available; this extra pass is deliberately not used during drag.
-  if (view.visible.length > 160 || view.edgeGroups.length > 220) return
-  const roots = view.visible.filter(({docId}) => !view.parent.has(docId)).map(({docId}) => docId)
-  const leaves = new Set(roots.filter(id => !view.children.has(id)))
-  const box = (id: string) => view.boxes.get(id)!
-  const forward = new Map<string,Set<string>>()
-  for (const {source,target} of view.edgeGroups) {
-    const next = forward.get(source) ?? new Set<string>()
-    next.add(target); forward.set(source,next)
-  }
-  const options = view.edgeGroups.filter(({source,target}) => leaves.has(source) && leaves.has(target) &&
-    base[source+':'+target]?.length && [...(forward.get(source) ?? [])].some(mid => {
-      const x = box(mid).x
-      return x > box(source).x+box(source).width && x+box(mid).width < box(target).x && forward.get(mid)?.has(target)
-    })).sort((a,b) => box(b.target).x-box(b.source).x - (box(a.target).x-box(a.source).x))
-  let baseline: ReturnType<typeof routeMetrics> | undefined
-  for (const {source,target} of options.slice(0,2)) {
-    const a = box(source), b = box(target), left = a.x+a.width, right = b.x
-    const others = roots.filter(id => id!==source && id!==target).map(box)
-    const intervals = others.filter(r => r.x<right && r.x+r.width>left)
-      .map(r => [r.y-clearance,r.y+r.height+clearance]).sort((p,q) => p[0]-q[0])
-    // Interior gaps only: no new perimeter, no movement of other cards.
-    const gaps: number[] = []
-    let occupiedUntil = intervals[0]?.[1] ?? 0
-    for (const [top,bottom] of intervals.slice(1)) {
-      if (top-occupiedUntil >= 8) gaps.push((top+occupiedUntil)/2)
-      occupiedUntil = Math.max(occupiedUntil,bottom)
-    }
-    const ay = a.y+a.height/2, by = b.y+b.height/2
-    const inBetween = gaps.filter(y => y>=Math.min(ay,by) && y<=Math.max(ay,by))
-    inBetween.sort((p,q) => Math.abs(p-(ay+by)/2)-Math.abs(q-(ay+by)/2))
-    const sameColumn = (own: Box, other: Box) => own.x<other.x+other.width && own.x+own.width>other.x
-    const valid = (own: Box,y: number) => others.every(other => !sameColumn(own,other) ||
-      (own.y<other.y ? y+own.height+clearance<=other.y : y>=other.y+other.height+clearance))
-    const y = inBetween.find(lane => valid(a,lane-a.height/2) && valid(b,lane-b.height/2))
-    if (y===undefined) continue
-    const moves = new Map([[source,{x:a.x,y:y-a.height/2}], [target,{x:b.x,y:y-b.height/2}]])
-    const candidate = trial(moves)
-    if (candidate.routes[source+':'+target]?.length!==0) continue
-    baseline ??= routeMetrics(view,base)
-    const next = routeMetrics(candidate.view,candidate.routes)
-    if (next.missing<=baseline.missing && next.crossings<=baseline.crossings &&
-        next.shared<=baseline.shared+1 && next.bends<baseline.bends) return {moves,routes:candidate.routes}
-  }
+  return {missing,bends,crossings,shared,near,falseJunctions,shortApproach}
 }

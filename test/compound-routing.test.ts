@@ -5,6 +5,7 @@ import type { Box } from '../src/canvas-projection.ts'
 import { compoundRoutes, dependencyCrossingGaps, dependencyPorts } from '../src/compound-routing.ts'
 import type { Point, TaskTree } from '../src/graph.ts'
 import { layoutGraph } from '../src/layout.ts'
+import { readingLanes } from '../src/reading-lanes.ts'
 
 function graph(ids: string, edges: string[], composition: string[]): TaskTree {
   return { id:'tree',name:'tree',nodes:[...ids].map(docId => ({docId,title:docId,x:0,y:0})),
@@ -44,13 +45,12 @@ async function verify(tree: TaskTree) {
 test('#17: actual A→D route avoids P, B and C and stays distinct from C→D', async () => {
   const tree=graph('ACDPB',['AB','AC','AD','CD'],['BP'])
   const routes=await verify(tree)
-  assert.deepEqual(routes['A:D'], [], 'the shortcut is an unobstructed horizontal backbone')
   const result = await layoutGraph(tree)
-  const y = result.positions.get('A')!.y + 31
-  assert.equal(result.positions.get('D')!.y + 31, y)
-  assert.ok(result.positions.get('B')!.y + 62 < y && result.positions.get('C')!.y > y)
-  const cd = routes['C:D']
-  assert.ok(cd.at(-1)!.x >= result.positions.get('D')!.x - 20, 'short join into the shared target')
+  const view = projectCanvas({...tree,nodes:tree.nodes.map(n=>({...n,...result.positions.get(n.docId)}))})
+  const ports = dependencyPorts(view)
+  assert.ok(routes['A:D'] && routes['C:D'])
+  assert.notEqual(ports.get('A:D')!.target.y,ports.get('C:D')!.target.y,
+    'the bypass and the chain have separate arrows')
   tree.collapsed=['P']
   const folded=await verify(tree)
   assert.ok(folded['A:P'] && !folded['A:B'])
@@ -167,4 +167,48 @@ test('2/5/8 dependents share an exit, while only saturated incoming sides bundle
     assert.equal(dependencyPorts(folded).get('P:R0')!.sharedSource!.edgeKeys.length,count)
     assert.deepEqual(folded.edgeGroups.find(edge=>edge.source==='L0')!.ids,['L0:X'])
   }
+})
+
+test('auto layout gives the exact three-way example a chain lane, a bypass above and a real branch below', async () => {
+  for (const source of ['P','B']) {
+    const tree = graph('ADESPB',['AD','DE','AE','AB','SB',source+'E'],['BP'])
+    tree.edges.find(edge=>edge.source==='S')!.kind='hard'
+    const original = JSON.stringify(tree)
+    const result = await layoutGraph(tree)
+    assert.deepEqual(await layoutGraph(tree),result)
+    await verify(tree)
+    const {positions,routes}=result
+    const canvas = projectCanvas({...tree,nodes:tree.nodes.map(n=>({...n,...positions.get(n.docId)}))})
+    const ports = dependencyPorts(canvas), y=positions.get('A')!.y+31
+    assert.equal(positions.get('D')!.y+31,y)
+    assert.equal(positions.get('E')!.y+31,y)
+    assert.equal(canvas.boxes.get('P')!.y>y,true)
+    assert.deepEqual(routes['A:D'],[])
+    assert.deepEqual(routes['D:E'],[])
+    assert.ok(routes['A:E'].some(point=>point.y<positions.get('D')!.y),'bypass above main task')
+    const targets=['A:E','D:E',source+':E'].map(key=>ports.get(key)!.target)
+    assert.deepEqual(targets.map(p=>p.y),[y-12,y,y+12])
+    for (const key of ['A:E',source+':E']) {
+      const last = routes[key].at(-1)!, end=ports.get(key)!.target
+      assert.equal(last.y,end.y)
+      assert.ok(end.x-last.x>=40,'approach before arrow leaves room to trace it')
+    }
+    assert.notEqual(routes['A:E'].at(-1)!.x,routes[source+':E'].at(-1)!.x)
+    assert.equal(canvas.edgeGroups.filter(e=>e.target==='E').length,3)
+    assert.equal(JSON.stringify(tree),original)
+    const folded = projectCanvas({...tree,collapsed:['P'],nodes:tree.nodes.map(n=>({...n,...positions.get(n.docId)}))})
+    assert.deepEqual(folded.edgeGroups.find(e=>e.source==='P'&&e.target==='E')!.ids,[source+':E'])
+  }
+})
+
+test('reading lanes do not invent a backbone for ties, cycles or unrelated components', () => {
+  const tree = graph('ABCDEFGHIJ', ['AB','BD','AC','CD','EF','FG','GH','HE','IJ'], [])
+  const view=place(tree,{A:[0,0],B:[270,0],C:[270,130],D:[540,0],E:[0,400],F:[270,400],
+    G:[540,400],H:[810,400],I:[0,700],J:[270,700]})
+  assert.deepEqual(readingLanes(view),[])
+  tree.edges=tree.edges.filter(edge=>edge.source!=='C')
+  const [lane,...others]=readingLanes(projectCanvas({...tree,nodes:tree.nodes.map(n=>n.docId==='D'?{...n,y:80}:n)}))
+  assert.deepEqual(lane.chain,['A','B','D'])
+  assert.deepEqual([...lane.shifts.keys()].sort(),['A','B','C','D'])
+  assert.deepEqual(others,[])
 })
