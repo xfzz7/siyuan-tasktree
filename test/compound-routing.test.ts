@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { projectCanvas } from '../src/canvas-projection.ts'
 import type { Box } from '../src/canvas-projection.ts'
-import { compoundRoutes } from '../src/compound-routing.ts'
+import { compoundRoutes, dependencyCrossingGaps, dependencyPorts } from '../src/compound-routing.ts'
 import type { Point, TaskTree } from '../src/graph.ts'
 import { layoutGraph } from '../src/layout.ts'
 
@@ -23,9 +23,10 @@ async function verify(tree: TaskTree) {
   const view = projectCanvas({...tree,nodes:tree.nodes.map(n=>({...n,...positions.get(n.docId)}))})
   assert.deepEqual(routes,compoundRoutes(view))
   assert.deepEqual(Object.keys(routes).sort(),view.edgeGroups.map(g=>g.source+':'+g.target).sort())
+  const ports = dependencyPorts(view)
   for (const {source,target} of view.edgeGroups) {
-    const from = view.boxes.get(source)!, to = view.boxes.get(target)!
-    const path = [{x:from.x+from.width,y:from.y+from.height/2},...routes[source+':'+target],{x:to.x,y:to.y+to.height/2}]
+    const port = ports.get(source+':'+target)!
+    const path = [port.source,...routes[source+':'+target],port.target]
     const allowed = new Set([source,target])
     for (let id of [source,target]) while (view.parent.has(id)) {id=view.parent.get(id)!; allowed.add(id)}
     for (let i=1;i<path.length;i++) {
@@ -72,4 +73,63 @@ test('an occupied corridor never moves or expands unrelated containers to force 
   await verify(tree)
   tree.collapsed = ['P','G']
   await verify(tree)
+})
+
+function place(tree: TaskTree, positions: Record<string, [number, number]>) {
+  for (const {docId} of tree.nodes) assert.ok(positions[docId])
+  tree.nodes = tree.nodes.map(node => ({ ...node, x: positions[node.docId][0], y: positions[node.docId][1] }))
+  return projectCanvas(tree)
+}
+
+test('distinct entrances and exits on both sides of the screenshot-like graph', async () => {
+  const tree = graph('ASPBDE', ['AB','AD','SD','PE','DE'], ['BP'])
+  const view = place(tree, {A:[0,58], S:[0,203], P:[268,0], B:[292,72], D:[284,192.5], E:[584,58]})
+  const original = JSON.stringify(tree)
+  const routes = compoundRoutes(view)
+  const ports = dependencyPorts(view)
+  for (const [first, second, side] of [['A:B','A:D','source'], ['A:D','S:D','target'], ['P:E','D:E','target']] as const) {
+    const a = ports.get(first)![side], b = ports.get(second)![side]
+    assert.equal(a.x,b.x)
+    assert.ok(b.y-a.y >= 12, 'two dependencies need separately traceable endpoints')
+    const end = side === 'source' ? 0 : -1
+    assert.equal(routes[first].at(end)!.y, a.y)
+    assert.equal(routes[second].at(end)!.y, b.y)
+  }
+  assert.equal(JSON.stringify(tree),original)
+  const reordered = projectCanvas({...tree,edges: [...tree.edges].reverse()})
+  assert.deepEqual(compoundRoutes(reordered),routes)
+  await verify(tree)
+})
+
+test('manual movement, nested child and collapsed proxy anchors never rewrite dependencies', () => {
+  const tree = graph('APQBD', ['AB','BD','PD'], ['QP','BQ'])
+  const view = place(tree, {A:[0,95], P:[268,0], Q:[292,72], B:[316,144], D:[650,95]})
+  const original = JSON.stringify(tree.edges)
+  const ports = dependencyPorts(view)
+  assert.equal(ports.get('B:D')!.source.x,view.boxes.get('B')!.x+view.boxes.get('B')!.width)
+  assert.equal(ports.get('P:D')!.source.x,view.boxes.get('P')!.x+view.boxes.get('P')!.width)
+  assert.ok(compoundRoutes(view)['B:D'])
+  tree.nodes.find(n=>n.docId==='D')!.y += 250
+  const moved = projectCanvas(tree)
+  assert.notDeepEqual(compoundRoutes(moved)['B:D'],compoundRoutes(view)['B:D'])
+  tree.collapsed=['P']
+  const collapsed=projectCanvas(tree)
+  assert.deepEqual(collapsed.edgeGroups.find(e=>e.source==='P' && e.target==='D')!.ids,['B:D','P:D'])
+  assert.ok(compoundRoutes(collapsed)['P:D'] && !compoundRoutes(collapsed)['B:D'])
+  assert.equal(JSON.stringify(tree.edges), original)
+})
+
+test('an unavoidable crossing is visibly not a junction and has no overlapping tracks', () => {
+  const tree = graph('ABPXCD', ['AD','BC'], ['XP'])
+  const view = place(tree, {A:[0,0], B:[0,104], P:[265,0], X:[290,72], C:[560,0], D:[560,113]})
+  const routes = compoundRoutes(view)
+  const gaps = dependencyCrossingGaps(dependencyPorts(view),routes)
+  assert.deepEqual([...gaps.values()].flatMap(gap=>Object.values(gap).flat()),[31])
+  assert.ok(routes['B:C'][0].x!==routes['B:C'][1].x, 'stay clear of a false junction at the other task’s exit')
+})
+
+test('a simple flat chain still uses straight single ports', async () => {
+  const { positions,routes } = await layoutGraph(graph('ABC',['AB','BC'],[]))
+  assert.deepEqual(Object.values(routes),[[],[]])
+  assert.equal(positions.get('A')!.y,positions.get('C')!.y)
 })

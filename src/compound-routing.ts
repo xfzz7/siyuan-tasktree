@@ -16,15 +16,81 @@ function crosses(a: Point, b: Point, r: Box) {
     : a.y > r.y && a.y < r.y + r.height && overlap(a.x,b.x,r.x,r.x+r.width) > 0
 }
 
+const edgeKey = (edge: {source: string; target: string}) => edge.source + ':' + edge.target
+const compareKeys = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
+const middle = (box: Box) => box.y + box.height / 2
+
+export function dependencyPorts(view: ProjectedCanvas) {
+  const ports = new Map<string, { source: Point; target: Point; sourceOffset: number; targetOffset: number }>()
+  for (const edge of view.edgeGroups) {
+    const from = view.boxes.get(edge.source)!, to = view.boxes.get(edge.target)!
+    ports.set(edgeKey(edge), { source: { x: from.x + from.width, y: middle(from) },
+      target: { x: to.x, y: middle(to) }, sourceOffset: 0, targetOffset: 0 })
+  }
+  for (const side of ['source', 'target'] as const) {
+    const peer = side === 'source' ? 'target' : 'source'
+    const buckets = new Map<string, typeof view.edgeGroups>()
+    for (const edge of view.edgeGroups) {
+      const bucket = buckets.get(edge[side])
+      if (bucket) bucket.push(edge)
+      else buckets.set(edge[side], [edge])
+    }
+    for (const [id, edges] of buckets) {
+      if (edges.length < 2) continue
+      const box = view.boxes.get(id)!
+      const dy = (edge: typeof edges[number]) => middle(view.boxes.get(edge[peer])!) - middle(box)
+      edges.sort((a,b) => dy(a) - dy(b) || compareKeys(edgeKey(a),edgeKey(b)))
+      const primary = edges.reduce((best, edge, i) => Math.abs(dy(edge)) < Math.abs(dy(edges[best])) ? i : best, 0)
+      // Keep the straightest connection centered when the card has room. For
+      // larger fan-outs use the full available side instead of crowding them.
+      const radius = box.height / 2 - 12
+      const step = 12
+      const origin = step * Math.max(primary, edges.length - primary - 1) <= radius
+        ? primary : (edges.length - 1) / 2
+      const spacing = Math.min(step, radius / Math.max(origin, edges.length - origin - 1))
+      edges.forEach((edge,i) => {
+        const port = ports.get(edgeKey(edge))!
+        const offset = (i-origin)*spacing
+        port[side].y += offset
+        port[side === 'source' ? 'sourceOffset' : 'targetOffset'] = offset
+      })
+    }
+  }
+  return ports
+}
+
+function congestion(a: Point, b: Point, used: Segment[]) {
+  let cost = 0
+  const vertical = a.x === b.x
+  for (const [u,v] of used) {
+    const otherVertical = u.x === v.x
+    if (vertical === otherVertical) {
+      const distance = Math.abs(vertical ? a.x-u.x : a.y-u.y)
+      if (distance < 10) {
+        const span = vertical ? overlap(a.y,b.y,u.y,v.y) : overlap(a.x,b.x,u.x,v.x)
+        cost += span * (10-distance)/4
+      }
+    } else {
+      const [p,q,r,s] = vertical ? [a,b,u,v] : [u,v,a,b]
+      // Include bends touching another track, not just strict intersections.
+      if (p.x >= Math.min(r.x,s.x) && p.x <= Math.max(r.x,s.x) &&
+          r.y >= Math.min(p.y,q.y) && r.y <= Math.max(p.y,q.y)) cost += 45
+    }
+  }
+  return cost
+}
+
 // A* over adjacent obstacle-side lanes (not pixels). Generate intersections on
 // demand. Bend and shared-track penalties favor readable direct dependencies.
 function connect(start: Point, end: Point, obstacles: Box[], used: Segment[]): Point[] | undefined {
   const s = { x: start.x + stub, y: start.y }, t = { x: end.x - stub, y: end.y }
   const lanes = (values: number[]) => [...new Set(values)].sort((a,b) => a-b)
-  const xs = lanes([s.x,t.x,...obstacles.flatMap(r => [r.x,r.x+r.width])])
-  const ys = lanes([s.y,t.y,...obstacles.flatMap(r => [r.y,r.y+r.height])])
+  // Add candidate tracks near both ports and in the central corridor. Only
+  // obstacle sides plus a fixed number of lanes are needed per edge.
+  const xs = lanes([s.x,t.x,s.x+12,t.x-12,(s.x+t.x)/2,...obstacles.flatMap(r => [r.x,r.x+r.width])])
+  const ys = lanes([s.y,t.y,s.y-12,s.y+12,t.y-12,t.y+12,...obstacles.flatMap(r => [r.y,r.y+r.height])])
   const blocked = (a: Point, b: Point) => obstacles.some(r => crosses(a,b,r))
-  if (s.y === t.y && s.x <= t.x && !blocked(s,t)) return [start,end]
+  if (s.y === t.y && s.x <= t.x && !blocked(s,t) && !congestion(s,t,used)) return [start,end]
   const queue: Visit[] = []
   const key = (x: number,y: number,v: boolean) => 2*(y*xs.length+x)+Number(v)
   const best = new Map<number, number>()
@@ -70,11 +136,7 @@ function connect(start: Point, end: Point, obstacles: Box[], used: Segment[]): P
       if (x<0 || y<0 || x>=xs.length || y>=ys.length) continue
       const b = { x: xs[x], y: ys[y] }, vertical = a.x === b.x
       if (blocked(a,b)) continue
-      let cost = n.cost + length(a,b) + (vertical !== n.vertical ? 18 : 0)
-      for (const [u,v] of used) {
-        if (vertical && u.x === v.x && a.x === u.x) cost += 2 * overlap(a.y,b.y,u.y,v.y)
-        if (!vertical && u.y === v.y && a.y === u.y) cost += 2 * overlap(a.x,b.x,u.x,v.x)
-      }
+      const cost = n.cost + length(a,b) + (vertical !== n.vertical ? 18 : 0) + congestion(a,b,used)
       if (cost >= (best.get(key(x,y,vertical)) ?? Infinity)) continue
       push({x,y,vertical,cost,score:cost+length(b,t),previous:n})
     }
@@ -85,17 +147,17 @@ function connect(start: Point, end: Point, obstacles: Box[], used: Segment[]): P
 export function compoundRoutes(view: ProjectedCanvas) {
   const routes: Record<string,Point[]> = {}
   const used: Segment[] = []
+  const ports = dependencyPorts(view)
   const box = (id: string) => view.boxes.get(id)!
   const span = (e: {source:string;target:string}) => Math.abs(box(e.target).x - box(e.source).x)
   // Give long shortcuts a track before local branches reserve one.
-  for (const {source,target} of [...view.edgeGroups].sort((a,b) => span(b)-span(a))) {
+  for (const {source,target} of [...view.edgeGroups].sort((a,b) => span(b)-span(a) || compareKeys(edgeKey(a),edgeKey(b)))) {
     const allowed = new Set<string>()
     for (const id of [source,target]) {
       let p = view.parent.get(id)
       while (p && !allowed.has(p)) { allowed.add(p); p = view.parent.get(p) }
     }
-    const from = box(source), to = box(target)
-    const start = {x:from.x+from.width,y:from.y+from.height/2}, end = {x:to.x,y:to.y+to.height/2}
+    const { source: start, target: end } = ports.get(edgeKey({source,target}))!
     // A container enclosing a real endpoint may be crossed. Other containers
     // are solid: their children are already protected by their outer border.
     const obstacleIds = view.visible.filter(({docId}) => !allowed.has(docId) &&
@@ -115,17 +177,55 @@ export function compoundRoutes(view: ProjectedCanvas) {
   return routes
 }
 
+// A crossing can be unavoidable when task order is reversed on the two
+// sides of an obstacle. Leave a gap in the vertical track rather than
+// suggesting a dependency junction. Gaps only apply to the drawn centreline.
+export type RouteGaps = Record<number, number[]>
+export function dependencyCrossingGaps(ports: ReturnType<typeof dependencyPorts>, routes: Routes) {
+  const gaps = new Map<string, RouteGaps>()
+  const vertical: { key: string; index: number; top: number; bottom: number; x: number }[] = []
+  const horizontal: { key: string; y: number; left: number; right: number }[] = []
+  for (const [key, port] of ports) {
+    const bends = routes[key]
+    if (!bends) continue
+    const path = [port.source, ...bends, port.target]
+    for (let i=1; i<path.length; i++) {
+      const a = path[i-1], b = path[i]
+      if (a.x===b.x && a.y!==b.y) vertical.push({key, index:i, x:a.x, top:Math.min(a.y,b.y), bottom:Math.max(a.y,b.y)})
+      if (a.y===b.y && a.x!==b.x) horizontal.push({key, y:a.y, left:Math.min(a.x,b.x), right:Math.max(a.x,b.x)})
+    }
+  }
+  horizontal.sort((a,b) => a.y-b.y)
+  for (const v of vertical) {
+    let first = 0, last = horizontal.length
+    while (first < last) {
+      const mid = (first+last) >>> 1
+      if (horizontal[mid].y <= v.top+6) first = mid+1
+      else last = mid
+    }
+    for (let i=first; i<horizontal.length && horizontal[i].y < v.bottom-6; i++) {
+      const h = horizontal[i]
+      if (h.key===v.key || h.left >= v.x || h.right <= v.x) continue
+      let edge = gaps.get(v.key)
+      if (!edge) { edge = {}; gaps.set(v.key,edge) }
+      ;(edge[v.index] ??= []).push(h.y)
+    }
+  }
+  return gaps
+}
+
 // Score the same orthogonal segments the canvas will use. Endpoint junctions
 // are not crossings, and a short shared port lead is normal in a fan-out/in.
 function routeMetrics(view: ProjectedCanvas, routes: Routes) {
   const drawn: {source: string; target: string; segments: Segment[]}[] = []
   let missing = 0, bends = 0, crossings = 0, shared = 0
   const between = (n: number, a: number, b: number) => n > Math.min(a,b) && n < Math.max(a,b)
+  const ports = dependencyPorts(view)
   for (const {source,target} of view.edgeGroups) {
     const route = routes[source+':'+target]
     if (!route) { missing++; continue }
-    const from = view.boxes.get(source)!, to = view.boxes.get(target)!
-    const path = [{x:from.x+from.width,y:from.y+from.height/2}, ...route, {x:to.x,y:to.y+to.height/2}]
+    const {source: start, target: end} = ports.get(edgeKey({source,target}))!
+    const path = [start, ...route, end]
     const segments: Segment[] = []
     for (let i=1; i<path.length; i++) {
       const a=path[i-1], b=path[i]
