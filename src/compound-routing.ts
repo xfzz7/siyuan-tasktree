@@ -1,3 +1,4 @@
+import { corridorBends, obstacleIndex } from './corridor-routing.ts'
 import type { Box, projectCanvas } from './canvas-projection'
 import type { Point } from './graph'
 
@@ -143,7 +144,9 @@ function connect(start: Point, end: Point, s: Point, t: Point, obstacles: Box[],
   }
   const origin = { x: xs.indexOf(s.x), y: ys.indexOf(s.y) }
   push({ ...origin, vertical: false, cost: 0, score: length(s,t) })
-  while (queue.length) {
+  // Even a small, manually overlapped diagram must not monopolize an input turn.
+  let visitsLeft=1800
+  while (queue.length && visitsLeft-- > 0) {
     const n = pop(), a = { x: xs[n.x], y: ys[n.y] }
     if (n.cost !== best.get(key(n.x,n.y,n.vertical))) continue
     if (a.x === t.x && a.y === t.y) {
@@ -167,10 +170,59 @@ function connect(start: Point, end: Point, s: Point, t: Point, obstacles: Box[],
   // Manually overlapped cards can physically seal a port; never reuse stale bends.
 }
 
-export function compoundRoutes(view: ProjectedCanvas) {
+// Keep exhaustive congestion scoring for inspectable, small diagrams only.
+// Above either bound both initial rendering and automatic layout use the same
+// fixed-candidate router; the expensive Cartesian-grid search is never entered.
+export const detailedRouting = (view: ProjectedCanvas) => view.visible.length <= 18 &&
+  view.edgeGroups.length <= 24 && view.visible.length * view.edgeGroups.length <= 288
+// Tiny examples can be drawn precisely on the first paint without a preview.
+export const immediateRouting = (view: ProjectedCanvas) => view.visible.length <= 9 && view.edgeGroups.length <= 10
+
+function* corridorSteps(view: ProjectedCanvas, ports: ReturnType<typeof dependencyPorts>) {
+  const hit=obstacleIndex(view.visible.map(n=>({id:n.docId,box:view.boxes.get(n.docId)!})))
+  const routes: Routes={}
+  for (const {source,target} of view.edgeGroups) {
+    const ancestors=new Set<string>()
+    for (const id of [source,target]) {
+      let p=view.parent.get(id)
+      while (p && !ancestors.has(p)) {ancestors.add(p); p=view.parent.get(p)}
+    }
+    const key=edgeKey({source,target})
+    const {source:start,target:end,sharedSource,bundledTarget,approach}=ports.get(key)!
+    const exit=sharedSource?.outer ?? {x:start.x+stub,y:start.y}
+    const d=Math.max(stub,Math.min(approach,end.x-exit.x-10))
+    const skipLeads=new Set([...ancestors,source,target])
+    const entry=bundledTarget?.outer ?? [d,stub].map(n=>({x:end.x-n,y:end.y})).find(p=>!hit(p,end,skipLeads,0))
+    if (entry && !hit(start,exit,skipLeads,0) && !hit(entry,end,skipLeads,0)) {
+      const bends=corridorBends(exit,entry,ancestors,hit,clearance)
+      if (bends) routes[key]=bends
+    }
+    yield
+  }
+  return routes
+}
+
+// A frame can always use live endpoints. Complete only the current view;
+// yield to input/paint between batches instead of running on open/drag-stop.
+export async function cooperativeRoutes(view: ProjectedCanvas, ports: ReturnType<typeof dependencyPorts>,
+    current = () => true, yieldTurn = () => new Promise<void>(r=>setTimeout(r,0))) {
+  await yieldTurn()
+  const steps=routeSteps(view,ports)
+  while (current()) {
+    const until=performance.now()+6
+    let batch=64
+    do {
+      const step=steps.next()
+      if (step.done) return step.value
+    } while (--batch && performance.now()<until)
+    await yieldTurn()
+  }
+}
+
+function* routeSteps(view: ProjectedCanvas, ports: ReturnType<typeof dependencyPorts>) {
+  if (!detailedRouting(view)) return yield* corridorSteps(view,ports)
   const routes: Record<string,Point[]> = {}
   const used: Segment[] = []
-  const ports = dependencyPorts(view)
   const box = (id: string) => view.boxes.get(id)!
   const span = (e: {source:string;target:string}) => Math.abs(box(e.target).x - box(e.source).x)
   const axial = (e: {source:string;target:string}) => {
@@ -181,6 +233,7 @@ export function compoundRoutes(view: ProjectedCanvas) {
   // Long detours must route around that axis instead of turning it into a bypass.
   for (const {source,target} of [...view.edgeGroups].sort((a,b) =>
     Number(axial(b))-Number(axial(a)) || (axial(a) ? span(a)-span(b) : span(b)-span(a)) || compareKeys(edgeKey(a),edgeKey(b)))) {
+    yield
     const allowed = new Set<string>()
     for (const id of [source,target]) {
       let p = view.parent.get(id)
@@ -212,6 +265,11 @@ export function compoundRoutes(view: ProjectedCanvas) {
   return routes
 }
 
+export function compoundRoutes(view: ProjectedCanvas, ports=dependencyPorts(view)) {
+  const steps=routeSteps(view,ports)
+  for (;;) { const step=steps.next(); if (step.done) return step.value }
+}
+
 // A crossing can be unavoidable when task order is reversed on the two
 // sides of an obstacle. Leave a gap in the vertical track rather than
 // suggesting a dependency junction. Gaps only apply to the drawn centreline.
@@ -231,6 +289,9 @@ export function dependencyCrossingGaps(ports: ReturnType<typeof dependencyPorts>
     }
   }
   horizontal.sort((a,b) => a.y-b.y)
+  // Gaps are decoration, not dependencies. Dense all-to-all crossings can
+  // otherwise make this sweep quadratic even after efficient path planning.
+  let candidatesLeft=32_000
   for (const v of vertical) {
     let first = 0, last = horizontal.length
     while (first < last) {
@@ -239,6 +300,7 @@ export function dependencyCrossingGaps(ports: ReturnType<typeof dependencyPorts>
       else last = mid
     }
     for (let i=first; i<horizontal.length && horizontal[i].y < v.bottom-6; i++) {
+      if (--candidatesLeft<0) return gaps
       const h = horizontal[i]
       if (h.key===v.key || h.left >= v.x || h.right <= v.x) continue
       let edge = gaps.get(v.key)

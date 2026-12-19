@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
 import type { Connection, Edge, Node, NodeDragEvent, NodeMouseEvent, VueFlowStore } from '@vue-flow/core'
 import { dependencyLookup, edgeId, isComplete, layoutKey as treeLayoutKey } from './graph'
 import { visibleRegion, revealPan } from './initial-placement'
 import type { Box } from './canvas-projection'
 import { projectCanvas } from './canvas-projection'
-import { compoundRoutes, dependencyCrossingGaps, dependencyPorts } from './compound-routing'
+import { compoundRoutes, cooperativeRoutes, dependencyCrossingGaps, dependencyPorts, immediateRouting } from './compound-routing'
 import type { Point, TaskAggregate, TaskDocument, TaskTree, Viewport } from './graph'
 import TaskEdge from './TaskEdge.vue'
 import { taskNodeSize } from './layout'
@@ -166,11 +166,33 @@ watch([incomingNodes, dragging], ([next, active]) => {
 
 // Derive from the rendered boxes, including archive filtering and collapsed proxy endpoints.
 const routedPorts = computed(() => visualTree.value.composition?.length ? dependencyPorts(projection.value) : undefined)
+const storedRoutes = computed(() => {
+  const tree=visualTree.value
+  return tree.layout && tree.layout.key===treeLayoutKey(tree) ? tree.layout.routes : undefined
+})
+const pendingView = computed(() => !props.matrix && !dragging.value && !storedRoutes.value && routedPorts.value &&
+  !immediateRouting(projection.value) ? projection.value : undefined)
+const settled = shallowRef<{view: typeof projection.value; paths: Record<string,Point[]>}>()
+watch(pendingView, async (view,_,onCleanup) => {
+  settled.value=undefined
+  if (!view) return
+  let current=true
+  onCleanup(()=>{current=false})
+  try {
+    const paths=await cooperativeRoutes(view,routedPorts.value!,()=>current)
+    if (paths && current) settled.value={view,paths}
+  } catch (error) {
+    // The live preview still has real endpoints and inspectable bundles.
+    if (current) console.warn('TaskTree: using live dependency paths',error)
+  }
+},{immediate:true})
 const routes = computed(() => {
-  if (dragging.value) return undefined
-  const tree = visualTree.value
-  if (tree.layout && tree.layout.key === treeLayoutKey(tree)) return tree.layout.routes
-  return tree.composition?.length ? compoundRoutes(projection.value) : undefined
+  if (dragging.value || props.matrix) return
+  if (storedRoutes.value) return storedRoutes.value
+  const ports=routedPorts.value
+  if (!ports) return
+  const view=projection.value
+  return immediateRouting(view) ? compoundRoutes(view,ports) : settled.value?.view===view ? settled.value.paths : undefined
 })
 
 const crossingGaps = computed(() => {
@@ -196,14 +218,13 @@ const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group =
   })
   const stroke = satisfied ? 'var(--tt-edge-done)' : kinds.size > 1 ? 'var(--tt-muted)' : kinds.has('soft') ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
   const direct = !!props.selected && (group.source === props.selected || group.target === props.selected)
-  const ports = routedPorts.value?.get(key)
-  const shared = path ? ports?.sharedSource : undefined
-  const bundle = path ? ports?.bundledTarget : undefined
+  const ports = dragging.value ? undefined : routedPorts.value?.get(key)
+  const shared = ports?.sharedSource
+  const bundle = ports?.bundledTarget
   // Render each common segment only once. Branch routes still carry the
   // original style and remain individually selectable.
-  const owner = (keys: string[]) => keys.find(id => routes.value?.[id] !== undefined)
-  const sharedSource = shared && owner(shared.edgeKeys) === key ? shared : undefined
-  const bundleIds = bundle && owner(bundle.edgeKeys) === key
+  const sharedSource = shared && shared.edgeKeys[0] === key ? shared : undefined
+  const bundleIds = bundle && bundle.edgeKeys[0] === key
     ? bundle.edgeKeys.flatMap(id => projectedByKey.value.get(id)!.ids) : undefined
   const targetBundle = bundleIds && bundle ? { ...bundle, items: bundleIds.map(id => ({ id, label: relationLabel(id) })) } : undefined
   return {
@@ -211,6 +232,7 @@ const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group =
     data: { bends: path, targetOffset: ports?.targetOffset, targetAnchor: ports?.target, gaps: crossingGaps.value?.get(key),
       sourceLead: shared?.outer, targetLead: bundle?.outer, sharedSource, targetBundle,
       title: proxy && !bundle ? `折叠容器内的 ${group.ids.length} 条真实依赖：${group.ids.map(relationLabel).join('；')}` : undefined,
+      proxyItems: proxy && !bundle ? group.ids.map(id=>({id,label:relationLabel(id)})) : undefined,
       count: proxy ? group.ids.length : undefined },
     selectable: !proxy,
     class: props.selected && !direct ? 'tt-edge-quiet' : direct ? 'tt-edge-direct' : undefined,

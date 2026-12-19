@@ -8,18 +8,20 @@ import type { Point } from './graph'
 const props = defineProps<EdgeProps<{ bends?: Point[]; offset?: number; targetOffset?: number; targetAnchor?: Point;
   sourceLead?: Point; targetLead?: Point; sharedSource?: SharedPort;
   targetBundle?: SharedPort & { items: { id: string; label: string }[] };
-  gaps?: RouteGaps; title?: string; count?: number }>>()
+  gaps?: RouteGaps; proxyItems?: {id: string; label: string}[]; title?: string; count?: number }>>()
 const emit = defineEmits<{ inspectRelation: [id: string] }>()
 
 // An offset without a physical handle must meet the actual card border.
-const slottedTarget = computed(() => props.data?.targetOffset && props.data.bends ? props.data.targetAnchor : undefined)
+const slottedTarget = computed(() => props.data?.targetOffset ? props.data.targetAnchor : undefined)
 const trunkPath = (a: Point, b: Point) => `M${a.x},${a.y} L${b.x},${b.y}`
 const path = computed(() => {
   const offset = props.data?.offset ?? 0
   const sourceY = props.sourceY
   const targetY = slottedTarget.value?.y ?? (props.targetY + (props.data?.targetOffset ?? 0))
   if (!props.data?.bends) {
-    const shifted = getSmoothStepPath({ ...props, sourceY: sourceY + offset, targetY: targetY + offset })[0]
+    const start=props.data?.sourceLead ?? {x:props.sourceX,y:sourceY}
+    const end=props.data?.targetLead ?? {x:slottedTarget.value?.x ?? props.targetX,y:targetY}
+    const shifted = getSmoothStepPath({ ...props, sourceX:start.x, sourceY:start.y+offset, targetX:end.x, targetY:end.y+offset })[0]
     if (!offset) return shifted
     return `M${props.sourceX},${sourceY} L${props.sourceX},${sourceY + offset} ${shifted} L${props.targetX},${targetY}`
   }
@@ -74,6 +76,15 @@ const path = computed(() => {
     </details>
   </EdgeLabelRenderer>
   <EdgeLabelRenderer v-if="data?.title">
-    <span class="tt-proxy-edge-label" :style="{ transform: `translate(-50%, -50%) translate(${(sourceX + targetX) / 2}px, ${(sourceY + targetY) / 2}px)` }" :title="data.title" :aria-label="data.title">代理 {{ data.count }}</span>
+    <details class="tt-proxy-edge-label tt-bundle-label nodrag nopan"
+      :style="{ transform: `translate(-50%, -50%) translate(${(sourceX + targetX) / 2}px, ${(sourceY + targetY) / 2}px)` }"
+      @click.stop @keydown.esc="($event.currentTarget as HTMLDetailsElement).open = false">
+      <summary :title="data.title" :aria-label="data.title">代理 {{ data.count }}</summary>
+      <ul aria-label="折叠容器内的真实依赖">
+        <li v-for="item in data.proxyItems" :key="item.id">
+          <button type="button" class="tt-btn" @click="($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open'); emit('inspectRelation', item.id)">{{ item.label }}</button>
+        </li>
+      </ul>
+    </details>
   </EdgeLabelRenderer>
 </template>

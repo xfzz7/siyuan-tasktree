@@ -1,7 +1,7 @@
 import ELK from 'elkjs/lib/elk.bundled.js'
 import type { ElkNode } from 'elkjs/lib/elk-api.js'
 import { projectCanvas } from './canvas-projection.ts'
-import { compoundRoutes, routeMetrics } from './compound-routing.ts'
+import { cooperativeRoutes, dependencyPorts, detailedRouting, routeMetrics } from './compound-routing.ts'
 import type { TaskTree } from './graph'
 import { readingLanes } from './reading-lanes.ts'
 
@@ -118,10 +118,11 @@ async function layoutComposition(tree: LayoutInput) {
       childPositions: Object.fromEntries(at) })
   }
   let view = canvas(positions)
-  let routes = compoundRoutes(view)
+  const plan = async (canvas: typeof view) => await cooperativeRoutes(canvas,dependencyPorts(canvas)) ?? {}
+  let routes=await plan(view)
+  if (!detailedRouting(view)) return {positions,routes}
   // Bounded post-layout refinement. ELK still owns layer/column ordering,
   // composition packing and the unconstrained fallback for general graphs.
-  if (view.visible.length>100 || view.edgeGroups.length>150) return {positions,routes}
   const rootsNow = view.visible.filter(node=>!view.parent.has(node.docId)).map(node=>node.docId)
   const height = (state: typeof view) => Math.max(...rootsNow.map(id=>{
     const b = state.boxes.get(id)!
@@ -147,7 +148,7 @@ async function layoutComposition(tree: LayoutInput) {
       return a.x<b.x+b.width && b.x<a.x+a.width && a.y<b.y+b.height+10 && b.y<a.y+a.height+10
     }))
     if (overlap) continue
-    const nextRoutes=compoundRoutes(next), quality=routeMetrics(next,nextRoutes)
+    const nextRoutes=await plan(next), quality=routeMetrics(next,nextRoutes)
     if (quality.missing>baseline.missing || quality.falseJunctions>baseline.falseJunctions ||
         score(quality)>score(baseline)+lane.chain.length*18) continue
     for (const [id,point] of trial) positions.set(id,point)
