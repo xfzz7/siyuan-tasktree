@@ -20,8 +20,14 @@ const edgeKey = (edge: {source: string; target: string}) => edge.source + ':' + 
 const compareKeys = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 const middle = (box: Box) => box.y + box.height / 2
 
+export type SharedPort = { inner: Point; outer: Point; edgeKeys: string[] }
+type DependencyPort = {
+  source: Point; target: Point; sourceOffset: number; targetOffset: number
+  sharedSource?: SharedPort; bundledTarget?: SharedPort
+}
+
 export function dependencyPorts(view: ProjectedCanvas) {
-  const ports = new Map<string, { source: Point; target: Point; sourceOffset: number; targetOffset: number }>()
+  const ports = new Map<string, DependencyPort>()
   for (const edge of view.edgeGroups) {
     const from = view.boxes.get(edge.source)!, to = view.boxes.get(edge.target)!
     ports.set(edgeKey(edge), { source: { x: from.x + from.width, y: middle(from) },
@@ -38,12 +44,25 @@ export function dependencyPorts(view: ProjectedCanvas) {
     for (const [id, edges] of buckets) {
       if (edges.length < 2) continue
       const box = view.boxes.get(id)!
+      const radius = box.height / 2 - 12
+      const shared = side === 'source' || (edges.length - 1) * 12 > radius * 2
+      if (shared) {
+        const inner = { x: side === 'source' ? box.x+box.width : box.x, y: middle(box) }
+        const outer = { x: inner.x+(side === 'source' ? 24 : -24), y: inner.y }
+        const edgeKeys = edges.map(edgeKey).sort(compareKeys)
+        const corridor = { inner, outer, edgeKeys }
+        for (const key of edgeKeys) {
+          const port = ports.get(key)!
+          if (side === 'source') port.sharedSource = corridor
+          else port.bundledTarget = corridor
+        }
+        continue
+      }
       const dy = (edge: typeof edges[number]) => middle(view.boxes.get(edge[peer])!) - middle(box)
       edges.sort((a,b) => dy(a) - dy(b) || compareKeys(edgeKey(a),edgeKey(b)))
       const primary = edges.reduce((best, edge, i) => Math.abs(dy(edge)) < Math.abs(dy(edges[best])) ? i : best, 0)
       // Keep the straightest connection centered when the card has room. For
-      // larger fan-outs use the full available side instead of crowding them.
-      const radius = box.height / 2 - 12
+      // other small groups use the full available side.
       const step = 12
       const origin = step * Math.max(primary, edges.length - primary - 1) <= radius
         ? primary : (edges.length - 1) / 2
@@ -52,7 +71,7 @@ export function dependencyPorts(view: ProjectedCanvas) {
         const port = ports.get(edgeKey(edge))!
         const offset = (i-origin)*spacing
         port[side].y += offset
-        port[side === 'source' ? 'sourceOffset' : 'targetOffset'] = offset
+        port.targetOffset = offset
       })
     }
   }
@@ -82,12 +101,11 @@ function congestion(a: Point, b: Point, used: Segment[]) {
 
 // A* over adjacent obstacle-side lanes (not pixels). Generate intersections on
 // demand. Bend and shared-track penalties favor readable direct dependencies.
-function connect(start: Point, end: Point, obstacles: Box[], used: Segment[]): Point[] | undefined {
-  const s = { x: start.x + stub, y: start.y }, t = { x: end.x - stub, y: end.y }
+function connect(start: Point, end: Point, s: Point, t: Point, obstacles: Box[], used: Segment[]): Point[] | undefined {
   const lanes = (values: number[]) => [...new Set(values)].sort((a,b) => a-b)
   // Add candidate tracks near both ports and in the central corridor. Only
   // obstacle sides plus a fixed number of lanes are needed per edge.
-  const xs = lanes([s.x,t.x,s.x+12,t.x-12,(s.x+t.x)/2,...obstacles.flatMap(r => [r.x,r.x+r.width])])
+  const xs = lanes([s.x,t.x,s.x+12,t.x-12,(s.x+t.x)/2, ...(t.x-s.x > 96 ? [s.x+(t.x-s.x)/4,t.x-(t.x-s.x)/4] : []),...obstacles.flatMap(r => [r.x,r.x+r.width])])
   const ys = lanes([s.y,t.y,s.y-12,s.y+12,t.y-12,t.y+12,...obstacles.flatMap(r => [r.y,r.y+r.height])])
   const blocked = (a: Point, b: Point) => obstacles.some(r => crosses(a,b,r))
   if (s.y === t.y && s.x <= t.x && !blocked(s,t) && !congestion(s,t,used)) return [start,end]
@@ -157,19 +175,20 @@ export function compoundRoutes(view: ProjectedCanvas) {
       let p = view.parent.get(id)
       while (p && !allowed.has(p)) { allowed.add(p); p = view.parent.get(p) }
     }
-    const { source: start, target: end } = ports.get(edgeKey({source,target}))!
+    const { source: start, target: end, sharedSource, bundledTarget } = ports.get(edgeKey({source,target}))!
     // A container enclosing a real endpoint may be crossed. Other containers
     // are solid: their children are already protected by their outer border.
     const obstacleIds = view.visible.filter(({docId}) => !allowed.has(docId) &&
       (!view.parent.has(docId) || allowed.has(view.parent.get(docId)!)))
-    const exit = {x:start.x+stub, y:start.y}, entry = {x:end.x-stub, y:end.y}
+    const exit = sharedSource?.outer ?? {x:start.x+stub, y:start.y}
+    const entry = bundledTarget?.outer ?? {x:end.x-stub, y:end.y}
     if (obstacleIds.some(({docId}) => docId !== source && docId !== target &&
         (crosses(start,exit,box(docId)) || crosses(entry,end,box(docId))))) continue
     const obstacles = obstacleIds.map(({docId}) => {
       const r = box(docId)
       return {x:r.x-clearance,y:r.y-clearance,width:r.width+2*clearance,height:r.height+2*clearance}
     })
-    const path = connect(start,end,obstacles,used)
+    const path = connect(start,end,exit,entry,obstacles,used)
     if (!path) continue
     routes[source+':'+target] = path.slice(1,-1)
     for (let i=1; i<path.length; i++) used.push([path[i-1],path[i]])

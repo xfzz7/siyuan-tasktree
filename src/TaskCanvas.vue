@@ -178,26 +178,44 @@ const crossingGaps = computed(() => {
   return ports && paths ? dependencyCrossingGaps(ports, paths) : undefined
 })
 
+const dependenciesById = computed(() => new Map(props.tree.edges.map(edge => [edgeId(edge),edge])))
+const projectedByKey = computed(() => new Map(projection.value.edgeGroups.map(edge => [edge.source+':'+edge.target,edge])))
+function relationLabel(id: string) {
+  const edge = dependenciesById.value.get(id)!
+  const title = (doc: string) => props.documents[doc]?.title ?? doc
+  return `${title(edge.source)} → ${title(edge.target)}（${edge.kind === 'hard' ? '硬' : '软'}依赖）`
+}
 const treeEdges = computed<Edge[]>(() => projection.value.edgeGroups.map(group => {
-  const actual = props.tree.edges.find(edge => edgeId(edge) === group.ids[0])!
+  const key = group.source + ':' + group.target
+  const path = routes.value?.[key]
+  const kinds = new Set(group.ids.map(id => dependenciesById.value.get(id)!.kind))
   const proxy = group.ids.length > 1 || group.ids[0] !== `${group.source}:${group.target}`
   const satisfied = group.ids.every(id => {
-    const edge = props.tree.edges.find(item => edgeId(item) === id)!
+    const edge = dependenciesById.value.get(id)!
     return isComplete(props.aggregates[edge.source]?.status ?? props.documents[edge.source]?.status)
   })
-  const stroke = satisfied ? 'var(--tt-edge-done)' : actual.kind === 'soft' ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
+  const stroke = satisfied ? 'var(--tt-edge-done)' : kinds.size > 1 ? 'var(--tt-muted)' : kinds.has('soft') ? 'var(--tt-edge-soft)' : 'var(--tt-edge-hard)'
   const direct = !!props.selected && (group.source === props.selected || group.target === props.selected)
-  const ports = routedPorts.value?.get(group.source + ':' + group.target)
+  const ports = routedPorts.value?.get(key)
+  const shared = path ? ports?.sharedSource : undefined
+  const bundle = path ? ports?.bundledTarget : undefined
+  // Render each common segment only once. Branch routes still carry the
+  // original style and remain individually selectable.
+  const owner = (keys: string[]) => keys.find(id => routes.value?.[id] !== undefined)
+  const sharedSource = shared && owner(shared.edgeKeys) === key ? shared : undefined
+  const bundleIds = bundle && owner(bundle.edgeKeys) === key
+    ? bundle.edgeKeys.flatMap(id => projectedByKey.value.get(id)!.ids) : undefined
+  const targetBundle = bundleIds && bundle ? { ...bundle, items: bundleIds.map(id => ({ id, label: relationLabel(id) })) } : undefined
   return {
     id: proxy ? `proxy:${group.source}:${group.target}` : group.ids[0], source: group.source, target: group.target, type: 'task',
-    data: { bends: routes.value?.[group.source + ':' + group.target], sourceOffset: ports?.sourceOffset, targetOffset: ports?.targetOffset, sourceAnchor: ports?.source, targetAnchor: ports?.target, gaps: crossingGaps.value?.get(group.source + ':' + group.target), title: proxy ? `折叠容器内的 ${group.ids.length} 条真实依赖：${group.ids.map(id => {
-      const edge = props.tree.edges.find(item => edgeId(item) === id)!
-      return `${props.documents[edge.source]?.title ?? edge.source} → ${props.documents[edge.target]?.title ?? edge.target}`
-    }).join('；')}` : undefined, count: proxy ? group.ids.length : undefined },
+    data: { bends: path, targetOffset: ports?.targetOffset, targetAnchor: ports?.target, gaps: crossingGaps.value?.get(key),
+      sourceLead: shared?.outer, targetLead: bundle?.outer, sharedSource, targetBundle,
+      title: proxy && !bundle ? `折叠容器内的 ${group.ids.length} 条真实依赖：${group.ids.map(relationLabel).join('；')}` : undefined,
+      count: proxy ? group.ids.length : undefined },
     selectable: !proxy,
     class: props.selected && !direct ? 'tt-edge-quiet' : direct ? 'tt-edge-direct' : undefined,
     zIndex: direct ? 2 : 1,
-    markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 16, height: 16 },
+    markerEnd: bundle && !targetBundle ? undefined : { type: MarkerType.ArrowClosed, color: targetBundle ? 'var(--tt-muted)' : stroke, width: 16, height: 16 },
     style: { stroke, strokeWidth: group.ids[0] === props.selectedEdge && !proxy ? 3.5 : direct ? 2.75 : 2,
       strokeDasharray: satisfied ? undefined : '6 6' },
   }
@@ -358,7 +376,7 @@ defineExpose({ fit, insertionArea, revealAdded })
           :class="{ 'is-quiet': zoomLevel < .54 || !data.labelVisible }"><b v-if="data.overdue" class="tt-danger">逾期 · </b>{{ data.title }}</span>
       </div>
     </template>
-    <template #edge-task="edge"><TaskEdge v-bind="edge" /></template>
+    <template #edge-task="edge"><TaskEdge v-bind="edge" @inspect-relation="id => emit('selectEdge', id)" /></template>
     <template #node-composite="{ id, data }">
       <article class="tt-composite" :class="{ 'is-collapsed': data.collapsed }" :data-focus="data.focus">
         <svg class="tt-composite-border" :viewBox="`0 0 ${data.width} ${data.height}`" aria-hidden="true">

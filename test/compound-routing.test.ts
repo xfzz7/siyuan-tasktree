@@ -87,7 +87,11 @@ test('distinct entrances and exits on both sides of the screenshot-like graph', 
   const original = JSON.stringify(tree)
   const routes = compoundRoutes(view)
   const ports = dependencyPorts(view)
-  for (const [first, second, side] of [['A:B','A:D','source'], ['A:D','S:D','target'], ['P:E','D:E','target']] as const) {
+  const sourceAB = ports.get('A:B')!.sharedSource!
+  const sourceAD = ports.get('A:D')!.sharedSource!
+  assert.equal(sourceAB,sourceAD)
+  assert.equal(sourceAB.outer.x-sourceAB.inner.x,24)
+  for (const [first, second, side] of [['A:D','S:D','target'], ['P:E','D:E','target']] as const) {
     const a = ports.get(first)![side], b = ports.get(second)![side]
     assert.equal(a.x,b.x)
     assert.ok(b.y-a.y >= 12, 'two dependencies need separately traceable endpoints')
@@ -132,4 +136,35 @@ test('a simple flat chain still uses straight single ports', async () => {
   const { positions,routes } = await layoutGraph(graph('ABC',['AB','BC'],[]))
   assert.deepEqual(Object.values(routes),[[],[]])
   assert.equal(positions.get('A')!.y,positions.get('C')!.y)
+})
+
+test('2/5/8 dependents share an exit, while only saturated incoming sides bundle', () => {
+  for (const count of [2,5,8]) {
+    const positions: Record<string,[number,number]> = {P:[360,180], X:[384,252]}
+    const edges: TaskTree['edges'] = []
+    for (let i=0; i<count; i++) {
+      const kind = i % 2 ? 'soft' : 'hard'
+      positions['L'+i]=[0,80*i]; positions['R'+i]=[800,80*i]
+      edges.push({source:'L'+i,target:'X',kind},{source:'X',target:'R'+i,kind})
+    }
+    const tree = graph('',[],['XP'])
+    tree.nodes = Object.keys(positions).map(docId=>({docId,title:docId,x:0,y:0}))
+    tree.edges=edges
+    const view=place(tree,positions), original=JSON.stringify(tree)
+    const ports=dependencyPorts(view), routes=compoundRoutes(view)
+    assert.equal(Object.keys(routes).length, 2*count)
+    const incoming = ports.get('L0:X')!
+    const outgoing = ports.get('X:R0')!
+    assert.equal(outgoing.sharedSource!.edgeKeys.length,count)
+    assert.equal(incoming.bundledTarget?.edgeKeys.length,count===2 ? undefined : count)
+    if (count===2) assert.notEqual(incoming.target.y,ports.get('L1:X')!.target.y)
+    for (let i=1;i<count;i++) {
+      assert.equal(ports.get('X:R'+i)!.sharedSource,outgoing.sharedSource)
+      assert.equal(ports.get('L'+i+':X')!.bundledTarget,incoming.bundledTarget)
+    }
+    assert.equal(JSON.stringify(tree),original)
+    const folded=projectCanvas({...tree,collapsed:['P']})
+    assert.equal(dependencyPorts(folded).get('P:R0')!.sharedSource!.edgeKeys.length,count)
+    assert.deepEqual(folded.edgeGroups.find(edge=>edge.source==='L0')!.ids,['L0:X'])
+  }
 })
