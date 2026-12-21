@@ -134,3 +134,48 @@ test('cross-tree cycles clear misleading scores and preserve hard blockers and d
   }
   assert.deepEqual(plan(docs, trees), [])
 })
+
+test('automatic reconciliation must not erase custom per-row data while retiring an obsolete row', () => {
+  const { db, plan, apply, cell } = fixture()
+  apply(plan([a, b]))
+  const rowID = cell('primary', A)!.blockID
+  const notes = { key: { id: 'custom-notes', name: '我的备注', type: 'text' },
+    values: [{ blockID: rowID, type: 'text', text: { content: '不能重算的手写备注' } }] }
+  db.keyValues.push(notes)
+  const view = { name: '我的视图', id: 'mine', pageSize: 5 }
+  db.views.push(view)
+  assert.deepEqual(plan([a, b]), [], 'unrelated custom data does not stop a clean refresh')
+  assert.throws(() => plan([b]), /自定义/)
+  assert.equal(cell('primary', A)?.blockID, rowID)
+  assert.deepEqual(notes.values[0].text, { content: '不能重算的手写备注' })
+  assert.deepEqual(db.views, [view])
+  notes.values.length = 0
+  apply(plan([b]))
+  assert.deepEqual(plan([b]), [])
+  assert.deepEqual(db.views, [view])
+})
+
+test('partial index preserves an unseen row and custom values while recalculating a healthy task', () => {
+  const { db, cell, apply, plan }=fixture()
+  apply(plan([a,b]))
+  const before=structuredClone(cell('document',A))
+  const rowID=before!.blockID
+  db.keyValues.push({key:{id:'notes',type:'text',name:'User notes'},values:[{type:'text',blockID:rowID,text:{content:'keep'}}]})
+  const missing: TaskDocument={...a,missing:true}
+  const docs={ [A]:missing,[B]:{...b,status:'doing' as const} }
+  const tree=graph([missing,b])
+  const changes=planCalculation(ref,db,[tree],docs,aggregateTasks(docs,[tree]),start,true)
+  assert.ok(changes.some((op:Operation)=>op.keyID==='manual'))
+  assert.ok(!changes.some((op:Operation)=>op.rowID===rowID || op.action==='removeAttrViewBlock'))
+  apply(changes)
+  assert.deepEqual(cell('document',A),before)
+  assert.equal(cell('notes',A)?.text?.content,'keep')
+})
+
+test('unknown future address in a V3 schema does not grant authority to discard its custom values',()=>{
+  const {db,cell,apply,plan}=fixture()
+  apply(plan([a]))
+  const rowID=cell('document',A)!.blockID
+  db.keyValues.push({key:{id:'future',type:'text',name:'Custom'},values:[{type:'text',blockID:rowID,text:{content:'keep'}}]})
+  assert.throws(()=>planCalculation({...ref,fields:{...fields,future:'future'}},db,[],{},{},start),/自定义/)
+})

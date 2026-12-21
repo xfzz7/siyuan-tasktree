@@ -1,3 +1,4 @@
+import { planDocumentReplacement } from './document-repair'
 import { removedMemberships } from './membership'
 import { verifyOperations } from './native-verification'
 import { insertRows, nodeID, primary, readDatabase, relationCell, removeRows, rows, selectCell, textCell, transaction, updateCell } from './av'
@@ -18,11 +19,6 @@ type StoredEdge = Dependency & { tree: string; origin: Origin }
 type TreeLayout = Pick<TaskTree, 'viewport' | 'layout' | 'childPositions' | 'collapsed'> & { positions: Record<string, Point> }
 type Layouts = Record<string, TreeLayout>
 type Documents = Map<string, TaskDocument>
-class UnconfirmedDocuments extends Error {
-  constructor(count: number) {
-    super(`有 ${count} 篇任务文档暂时无法确认。已保留任务和依赖，画布可查看；TaskTree 暂停写入和刷新派生字段。请检查思源索引、同步和笔记本状态后刷新。`)
-  }
-}
 const databaseRoles = ['trees', 'tasks', 'edges'] as const
 const validID = /^\d{14}-[a-z0-9]{7}$/
 const relation = (row: Row, key: string) => row.cells.get(key)?.relation?.blockIDs ?? []
@@ -202,6 +198,20 @@ export function planUpdates(schema: Schema, current: ReturnType<typeof readWorks
   const treeRows = new Map(current.treeRows)
   const taskRows = new Map(current.tasks)
   if (!writeSources) return { operations }
+  if (schema.nativeStorage === 3 && workspace.trees.some(tree => tree.excluded?.length)) throw new Error('本机临时排除不能写入共享数据库。')
+  // A normal edit is not an implicit repair. Compare scoped source evidence,
+  // never the visibility of a projected card, to authorize changes here.
+  for (const before of current.workspace.trees) {
+    if (!before.missingDocuments?.length) continue
+    const next = workspace.trees.find(t => t.id === before.id)
+    const unknown = new Set(before.missingDocuments.map(d => d.id))
+    const evidence = (t: TaskTree) => JSON.stringify([
+      t.nodes.filter(n => unknown.has(n.docId)).map(n => n.docId).sort(),
+      t.edges.filter(e => unknown.has(e.source) || unknown.has(e.target)).map(e => [e.source,e.target,e.kind]).sort(),
+      Object.entries(t.childKinds ?? {}).filter(([key]) => key.split(':').some(id => unknown.has(id))).sort(),
+    ])
+    if (!next || evidence(next) !== evidence(before)) throw new Error('操作涉及尚未确认的文档，已保留原记录。请先检查索引，或使用替换文档。')
+  }
 
   function insert(ref: DatabaseRef, id: string, document?: TaskDocument, title?: string): Row {
     operations.push(insertRows(ref, [{ id: document?.id ?? id, itemID: id, content: title, isDetached: !document }]))
@@ -258,13 +268,19 @@ export function planUpdates(schema: Schema, current: ReturnType<typeof readWorks
     // Losing a member in this tree cannot authorize deletion of an
     // unrelated, temporarily unresolved dependency in a different tree.
     for (const [key, edge] of targetEdges) {
-      if (lost.get(edge.source)?.has(edge.tree) || lost.get(edge.target)?.has(edge.tree)) targetEdges.delete(key)
+      if (lost.get(edge.source)?.has(edge.tree) || lost.get(edge.target)?.has(edge.tree)) {
+        if (current.workspace.trees.find(t => t.id === edge.tree)?.missingDocuments?.some(d =>
+          d.id === edge.source || d.id === edge.target)) throw new Error('移除将影响尚未确认的依赖，请先核对或替换文档。')
+        targetEdges.delete(key)
+      }
     }
     for (const [id, row] of current.tasks) {
       const lostTrees = lost.get(id)
       if (!lostTrees) continue
       const explicitItems = relation(row, schema.tasks.explicit)
       if (effective.has(id) || explicitItems.some(item => !knownTreeItems.has(item))) continue
+      if (current.workspace.trees.some(tree => tree.missingDocuments?.some(doc =>
+        doc.id === id || docs.get(id)?.ancestors?.includes(doc.id)))) throw new Error('尚不能确认该任务的最后归属，已保留任务行。')
       removedTasks.add(row.id)
       taskRows.delete(id)
     }
@@ -333,6 +349,9 @@ export function avWorkspace(plugin: string) {
   let legacyReported = false
   let orphanReported = false
   let calculationWarning = ''
+  let hierarchyWorkspace = ''
+  let lastHierarchy = new Map<string, string[]>()
+  let indexBaseline = new Map<string, import('./document-validity').DocumentValidity>()
 
   async function ensureEdgeDocumentFields(data: Awaited<ReturnType<typeof snapshot>>) {
     // Persist IDs before creating fields so interruption can retry the same IDs.
@@ -558,7 +577,13 @@ export function avWorkspace(plugin: string) {
   async function validateDocuments() {
     // The kernel can remove the bound row when a note disappears. Retain
     // endpoint evidence even if the row and both display relations are gone.
-    const ids = new Set(current.tasks.keys())
+    if (hierarchyWorkspace !== schema.docID) {
+      lastHierarchy.clear()
+      hierarchyWorkspace = schema.docID
+    }
+    // Warm instances can also recognize an unbound automatic child without
+    // any authored attributes or edges. Never create source rows from this.
+    const ids = new Set([...current.tasks.keys(), ...lastHierarchy.keys()])
     const fields = schema.edgeDocuments!
     for (const row of [...current.edges.values(), ...current.orphanEdges]) {
       if (option(row, schema.edges.origin) === sourceOptions.generated.name) continue
@@ -567,9 +592,34 @@ export function avWorkspace(plugin: string) {
         if (validID.test(doc)) ids.add(doc)
       }
     }
-    const validity = await documentValidity([...ids])
-    const uncertain = [...validity.values()].filter(state => state !== 'exists').length
-    if (uncertain) throw new UnconfirmedDocuments(uncertain)
+    indexBaseline = await documentValidity([...ids], true)
+    // SQL can lag document-tree metadata. Use positive ID-path evidence (or
+    // this instance's last observed path) only to *block* premature progress;
+    // it never restores a binding, enrolls a member or proves deletion.
+    const unknown = [...indexBaseline].filter(([, state]) => state === 'unknown').map(([id]) => id)
+    const ancestry = new Map<string, string[]>()
+    for (let i = 0; i < unknown.length; i += 12) {
+      await Promise.all(unknown.slice(i, i + 12).map(async id => {
+        const previous = lastHierarchy.get(id)
+        if (previous) ancestry.set(id, previous)
+        const entry = await request<{ path: string; notebook: string }>('filetree/getPathByID', { id }).catch(() => undefined)
+        const parts = typeof entry?.path === 'string' ? entry.path.split('/').slice(1) : []
+        if (entry && validID.test(entry.notebook) && parts.pop() === id + '.sy' && parts.every(p => validID.test(p))) {
+          ancestry.set(id, [entry.notebook, ...parts])
+        }
+      }))
+    }
+    for (const tree of current.workspace.trees) {
+      const referenced = new Set([...tree.nodes.map(n => n.docId), ...tree.edges.flatMap(e => [e.source, e.target]),
+        ...Object.keys(tree.childKinds ?? {}).flatMap(k => k.split(':'))])
+      const roots = new Set(tree.nodes.map(n => n.docId))
+      tree.missingDocuments = unknown.filter(id => referenced.has(id) || ancestry.get(id)?.some(parent => roots.has(parent))).map(id => ({
+        id, title: current.tasks.get(id)?.cells.get(current.taskPrimary)?.block?.content || id,
+        path: '', status: 'todo', missing: true, ancestors: ancestry.get(id),
+        // A hierarchy hint or override is not authority to reassign a member.
+        canReplace: roots.has(id) || tree.edges.some(e => e.source === id || e.target === id),
+      }))
+    }
   }
 
   async function verifiedSnapshot(operations: Operation[]) {
@@ -596,8 +646,9 @@ export function avWorkspace(plugin: string) {
   }
 
   async function checkBaseline(docs: Documents) {
-    const validity = await documentValidity([...docs.keys()])
-    if ([...validity.values()].some(state => state !== 'exists')) throw new Error('任务文档在同步期间发生变化，请刷新后重试。')
+    const validity = await documentValidity([...new Set([...indexBaseline.keys(), ...docs.keys()])], true)
+    if ([...docs.keys()].some(id => validity.get(id) !== 'exists') ||
+        [...indexBaseline].some(([id, state]) => validity.get(id) !== state)) throw new Error('任务文档在同步期间发生变化，请刷新后重试。')
     const latestSchema = await readSchema(schema.docID)
     if (JSON.stringify(latestSchema) !== JSON.stringify(schema)) throw new Error('数据库配置已变化，请刷新。')
     const data = await snapshot(schema)
@@ -612,7 +663,8 @@ export function avWorkspace(plugin: string) {
     const calc = schema.calculation!
     const db = await readDatabase(calc)
     const now = Date.now()
-    const plan = (database: typeof db) => planCalculation(calc, database, trees, input, aggregates, now)
+    const partial = [...indexBaseline.values()].some(s => s !== 'exists')
+    const plan = (database: typeof db) => planCalculation(calc, database, trees, input, aggregates, now, partial)
     const operations = plan(db)
     if (!operations.length) return
     const sources = await checkBaseline(docs)
@@ -649,20 +701,10 @@ export function avWorkspace(plugin: string) {
   return {
     dashboardID: () => schema?.docID ?? '',
     calculationWarning: () => calculationWarning,
-    async load(maintenance: boolean | 'replace-calculation' = false, exclusions?: Map<string, string[] | undefined>) {
+    async load(maintenance: boolean | 'replace-calculation' = false) {
       await initialize(maintenance)
       current = readWorkspace(schema, await snapshot(schema), {})
-      for (const tree of current.workspace.trees) {
-        const excluded = exclusions?.get(tree.id)
-        if (excluded?.length) tree.excluded = [...excluded]
-      }
-      try {
-        await validateDocuments()
-      } catch (error) {
-        if (!(error instanceof UnconfirmedDocuments)) throw error
-        current.workspace.readOnlyReason = error.message
-        return structuredClone(current.workspace)
-      }
+      await validateDocuments()
       if (current.orphanEdges.length && !orphanReported) {
         orphanReported = true
         await request('notification/pushMsg', { msg: 'TaskTree 发现端点不完整的依赖；已保留，请在原生依赖库中检查。', timeout: 10000 }).catch(() => undefined)
@@ -675,7 +717,8 @@ export function avWorkspace(plugin: string) {
         hydrateDocuments(docs)
         return
       }
-      if (workspace.trees.some(tree => tree.nodes.some(node => !docs.has(node.docId)))) {
+      if ([...docs.keys()].some(id => indexBaseline.get(id) === 'unknown') ||
+        workspace.trees.some(tree => tree.nodes.some(node => !docs.has(node.docId) && !tree.missingDocuments?.some(d => d.id === node.docId)))) {
         throw new Error('显式任务文档读取不完整，已暂停同步。请检查索引后刷新。')
       }
       if (writeSources) {
@@ -687,8 +730,18 @@ export function avWorkspace(plugin: string) {
         }
       }
       hydrateDocuments(docs)
-      const projected = workspace.trees.map(tree => withSubtasks(tree, [...docs.values()]))
+      const projected = workspace.trees.map(tree => withSubtasks({ ...tree, excluded: undefined }, [...docs.values()]))
+      const retainedPaths = new Map<string, string[]>()
+      for (const tree of projected) {
+        for (const doc of tree.missingDocuments ?? []) if (doc.ancestors) retainedPaths.set(doc.id, doc.ancestors)
+        for (const member of tree.nodes) {
+          const ancestors = docs.get(member.docId)?.ancestors
+          if (ancestors) retainedPaths.set(member.docId, ancestors)
+        }
+      }
+      lastHierarchy = retainedPaths
       const input = Object.fromEntries([...docs].map(([id, doc]) => [id, { ...doc }]))
+      for (const tree of projected) for (const doc of tree.missingDocuments ?? []) input[doc.id] ??= doc
       const aggregates = aggregateTasks(input, projected)
       for (const [id, doc] of docs) {
         const summary = aggregates[id]
@@ -696,10 +749,36 @@ export function avWorkspace(plugin: string) {
       }
       try {
         await materialize(projected, input, aggregates, docs)
-        calculationWarning = ''
+        calculationWarning = [...indexBaseline.values()].some(s => s !== 'exists')
+          ? '部分文档的索引尚未确认。原生计算看板可能保留上次结果，请勿据此推进，请核对并刷新。' : ''
       } catch (error) {
         calculationWarning = '任务计算库未更新，请检查同步后重试或执行 V3 维护。' + (error instanceof Error ? error.message : '')
       }
+    },
+    async replaceDocument(treeId: string, oldId: string, newId: string) {
+      requireWritable()
+      const docs = await readTreeDocuments([...current.workspace.trees.flatMap(t => t.nodes.map(n => n.docId)), newId, oldId])
+      if (docs.has(oldId)) throw new Error('原文档已恢复，请刷新后重试。')
+      const replacement = docs.get(newId)
+      if (!replacement || indexBaseline.get(oldId) !== 'unknown') throw new Error('原文档或替换目标的状态已改变，请刷新后重试。')
+      const operations = planDocumentReplacement(schema, current, treeId, oldId, replacement, docs)
+      await checkBaseline(docs)
+      const oldRow = current.tasks.get(oldId)?.id
+      const rewrites = current.workspace.trees.find(t => t.id === treeId)!.edges
+        .filter(e => e.source === oldId || e.target === oldId).map(edge => {
+          const before = { ...edge, tree: treeId, origin: 'manual' as const }
+          const after = { ...before, source: edge.source === oldId ? newId : edge.source, target: edge.target === oldId ? newId : edge.target }
+          return { row: current.edges.get(edgeKey(before))!.id, after: edgeKey(after) }
+        })
+      await transaction(operations)
+      const checked = await verifiedSnapshot(operations)
+      const tree = checked.workspace.trees.find(t => t.id === treeId)
+      if (rewrites.some(({ row, after }) => checked.edges.get(after)?.id !== row) ||
+        !tree?.nodes.some(n => n.docId === newId) || tree.nodes.some(n => n.docId === oldId) ||
+        tree.edges.some(e => e.source === oldId || e.target === oldId) || checked.tasks.get(oldId)?.id !== oldRow) {
+        throw new Error('替换未完整确认，请刷新核对，勿重复提交。')
+      }
+      current = checked
     },
     async createAttributeRow(id: string) {
       await editableTask(id)

@@ -1,6 +1,6 @@
 import { removalContext } from './membership'
 import { reactive } from 'vue'
-import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
+import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { executionByTree } from './execution'
@@ -14,7 +14,8 @@ type Maintenance = boolean | 'replace-calculation'
 
 export interface Persistence {
   createAttributeRow(id: string): Promise<void>
-  load(maintenance?: Maintenance, exclusions?: Map<string, string[] | undefined>): Promise<Workspace>
+  load(maintenance?: Maintenance): Promise<Workspace>
+  replaceDocument(treeId: string, oldId: string, newId: string): Promise<void>
   sync(workspace: Workspace, documents: Map<string, TaskDocument>, writeSources: boolean): Promise<void>
   setStatus(id: string, status: TaskStatus): Promise<void>
   setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]): Promise<void>
@@ -100,14 +101,8 @@ export function createWorkspace(storage: Persistence) {
   }
 
   async function loadDraft(maintenance: Maintenance = false) {
-    // Exclusions belong to this live workspace, not the native schema or AV.
-    const previous = new Map(state.workspace.trees.map(tree => [tree.id, tree.excluded]))
-    const workspace = await storage.load(maintenance, previous)
+    const workspace = await storage.load(maintenance)
     ensureActive()
-    for (const tree of workspace.trees) {
-      const excluded = previous.get(tree.id)
-      if (excluded?.length) tree.excluded = [...excluded]
-    }
     return workspace
   }
 
@@ -131,12 +126,24 @@ export function createWorkspace(storage: Persistence) {
     // Coalesce hints while a pass is active, including hints during failure.
     refreshAgain = false
     refreshPending = serialize(load).catch(error => {
-      if (!disposed) state.error = error instanceof Error ? error.message : String(error)
+      if (!disposed) {
+        state.error = error instanceof Error ? error.message : String(error)
+        // Keep the last view visible, but do not present a failed structural
+        // read as a current, editable snapshot. Successful load replaces it.
+        state.workspace.readOnlyReason = state.error
+      }
     }).then(() => {
       refreshPending = undefined
       if (refreshAgain && !disposed) return refresh()
     })
     return refreshPending
+  }
+
+  function verifyWritable() {
+    return serialize(async () => {
+      const draft = await loadDraft()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+    })
   }
 
   function initializeNewWorkspace(replaceCalculation = false) {
@@ -214,10 +221,17 @@ export function createWorkspace(storage: Persistence) {
       }
       if (docId !== undefined) {
         const graph = graphs.find(tree => tree.id === treeId)!
-        if (!graph.nodes.some(node => node.docId === docId)) throw new Error('这张任务树中已没有该节点。')
+        const node = graph.nodes.find(node => node.docId === docId)
+        if (!node) throw new Error('这张任务树中已没有该节点。')
         const tree = draft.trees.find(tree => tree.id === treeId)!
+        const ancestors = new Set(index.get(docId)?.ancestors)
+        // Even an explicit member can be inherited through another root. A
+        // local-only exclusion would let it reappear elsewhere after we had
+        // already retired its native attributes and dependent relations.
+        if (node.automatic || tree.nodes.some(member => ancestors.has(member.docId))) {
+          throw new Error('自动纳入的子任务暂不支持从此树单独移除；已保留任务属性和依赖。')
+        }
         removeMember(tree, docId)
-        if (!tree.excluded?.includes(docId)) (tree.excluded ??= []).push(docId)
       } else {
         draft.trees = draft.trees.filter(tree => tree.id !== treeId)
       }
@@ -357,20 +371,15 @@ export function createWorkspace(storage: Persistence) {
   }
 
   async function addDocument(treeId: string, id: string, point?: Point, replacement?: string) {
+    if (replacement) return serialize(async () => {
+      await loadDraft()
+      await storage.replaceDocument(treeId, replacement, id)
+      await load()
+    })
     const [doc] = await readDocuments([id])
     if (!doc) throw new Error('找不到这篇思源文档。')
-    await editGraph(treeId, async (tree, graph, documents) => {
-      if (replacement) {
-        if (documents.has(replacement)) throw new Error('原文档已恢复，请刷新后重试。')
-        replaceMember(tree, graph, replacement, doc)
-        return
-      }
+    await editTree(treeId, tree => {
       if (tree.nodes.some(node => node.docId === id)) return
-      if (tree.excluded?.length) {
-        const subtree = await readTreeDocuments([id])
-        if (!subtree.has(id)) throw new Error('找不到这篇思源文档，请刷新后重试。')
-        tree.excluded = tree.excluded.filter(item => !subtree.has(item))
-      }
       const position = point ?? { x: 0, y: 0 }
       tree.nodes.push({ docId: id, title: doc.title, ...position })
     })
@@ -458,7 +467,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, createAttributeRow, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, verifyWritable, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, createAttributeRow, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

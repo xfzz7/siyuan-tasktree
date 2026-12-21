@@ -40,3 +40,11 @@ test('a stuck descendant cursor fails closed rather than spinning forever', asyn
   }
   await assert.rejects(readTreeDocuments(['a']), /分页/)
 })
+
+test('strict validation distinguishes a failed kernel query from an unindexed document', async t => {
+  const previous=globalThis.fetch;t.after(()=>{globalThis.fetch=previous})
+  globalThis.fetch=async url=>String(url).endsWith('query/sql')?Response.json({code:0,data:[{count:2,ids:'A'}]})
+    :Response.json({code:0,data:{notebooks:[]}})
+  await assert.rejects(documentValidity(['A'],true),/不完整/)
+  assert.equal((await documentValidity(['A'])).get('A'),'unknown')
+})

@@ -70,7 +70,7 @@ function option(field: 'board' | 'execution' | 'urgency', name?: string): Cell {
 /** The caller provides a complete, expanded graph and manual document states.
  * No member, dependency, document or view operation belongs in this plan. */
 export function planCalculation({ avID, blockID, fields }: DatabaseRef & { fields: CalcFields }, db: Database,
-  trees: TaskTree[], docs: Record<string, TaskDocument>, aggregates: ReturnType<typeof aggregateTasks>, now = Date.now()) {
+  trees: TaskTree[], docs: Record<string, TaskDocument>, aggregates: ReturnType<typeof aggregateTasks>, now = Date.now(), incompleteIndex = false) {
   assertIsolated(db)
   const ref = { avID, blockID }
   const primaryID = primary(db).key.id
@@ -88,6 +88,7 @@ export function planCalculation({ avID, blockID, fields }: DatabaseRef & { field
   for (const tree of trees) {
     const label = duplicates.has(tree.name) ? tree.name + ' · ' + tree.id : tree.name
     for (const { docId, automatic } of tree.nodes) {
+      if (incompleteIndex && docs[docId]?.missing) continue
       if (!docs[docId] || docs[docId].missing || !aggregates[docId]) throw new Error('任务文档不完整，已暂停更新计算库。')
       const member = membership.get(docId) ?? { explicit: [], effective: [] }
       member.effective.push(label)
@@ -97,10 +98,19 @@ export function planCalculation({ avID, blockID, fields }: DatabaseRef & { field
   }
   const byDoc = new Map<string, Row>()
   const obsolete: string[] = []
+  const managed = new Set([primaryID, ...Object.keys(calcSpecs).map(name => fields[name as keyof CalcFields])])
   for (const row of rows(db).values()) {
     const id = row.cells.get(fields.document)?.text?.content
-    if (!id || !membership.has(id) || byDoc.has(id)) obsolete.push(row.id)
-    else byDoc.set(id, row)
+    if (!id || !membership.has(id) || byDoc.has(id)) {
+      if (incompleteIndex) continue // unseen descendants are not evidence of departure
+      // Removing a native row deletes every cell, including fields we cannot
+      // regenerate. Treat even an opaque custom cell as user-owned; an extra
+      // column or custom view by itself does not prevent cleanup.
+      if ([...row.cells.keys()].some(key => !managed.has(key))) {
+        throw new Error('计算库待移除行含有自定义单元格，已保留原行。请先检查和转移自定义数据。')
+      }
+      obsolete.push(row.id)
+    } else byDoc.set(id, row)
   }
 
   const { tasks, execution, composition, effective } = projectDecisionInputs(trees, trees, docs)

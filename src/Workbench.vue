@@ -124,6 +124,8 @@ const doc = computed(() => {
   const value = member.value && state.documents[member.value.docId]
   return value && !value.missing ? value : undefined
 })
+const inheritedMember = computed(() => !!member.value?.automatic || memberTree.value?.nodes.some(n =>
+  !n.automatic && doc.value?.ancestors?.includes(n.docId)))
 const edge = computed(() => tree.value?.edges.find(item => edgeId(item) === selectedEdge.value))
 const aggregates = computed(() => aggregateTasks(state.documents, state.workspace.trees))
 const pending = computed(() => memberTree.value && member.value
@@ -413,7 +415,7 @@ function startCreate() {
 function createAndAdd() {
   const targetId = treeId.value
   void run(async () => {
-    if (state.workspace.readOnlyReason) throw new Error(state.workspace.readOnlyReason)
+    await props.model.verifyWritable()
     if (!createdDoc.value) createdDoc.value = await createDocument(notebookId.value, name.value.trim())
     for (let attempt = 0; attempt < 14; attempt++) {
       if ((await readDocuments([createdDoc.value])).length) {
@@ -625,13 +627,21 @@ function confirmRemoval() {
           </div>
         </details>
       </div>
-      <div v-if="visibleError || notice || success || (!decisionView && (tree?.hiddenEdgeCount || deadlocked)) || state.workspace.readOnlyReason || matrixError" class="tt-notices">
+      <div v-if="visibleError || notice || success || (!decisionView && (tree?.hiddenEdgeCount || tree?.missingDocuments?.length || deadlocked)) || state.workspace.readOnlyReason || matrixError" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
           <button v-if="state.error.includes('V3')" class="tt-btn" @click="openDialog('maintenance')">维护数据库</button>
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
         <p v-if="success" class="tt-confirmation" role="status"><span aria-hidden="true">✓</span>{{ success }}</p>
         <p v-if="state.workspace.readOnlyReason" class="tt-alert" role="status">{{ state.workspace.readOnlyReason }}</p>
+        <div v-if="!decisionView && tree?.missingDocuments?.length" class="tt-alert" role="status">
+          以下文档尚未被索引确认。记录和原 ID 已保留；请先同步并刷新。若确实要改用另一篇笔记：
+          <div v-for="d in tree.missingDocuments" :key="d.id">
+            {{ d.title }} <code v-if="d.title !== d.id">{{ d.id }}</code>
+            <button v-if="d.canReplace" class="tt-btn" :disabled="busy" @click="openPicker(d.id)">替换此树中的文档</button>
+            <span v-else>请核对文档层级或原生依赖。</span>
+          </div>
+        </div>
         <p v-if="!decisionView && tree?.hiddenEdgeCount" class="tt-alert" role="status">
           {{ tree.hiddenEdgeCount }} 条手动依赖因循环隐藏，硬约束仍生效。
         </p>
@@ -741,7 +751,7 @@ function confirmRemoval() {
               </template>
               <template v-else>
                 <p class="tt-hint">文档可能已删除，或笔记本暂未打开。可刷新文档，或替换节点并保留连线。</p>
-                <button class="tt-btn" @click="openPicker(member.docId)">替换文档</button>
+                <button v-if="tree?.missingDocuments?.some(d => d.id === member!.docId && d.canReplace)" class="tt-btn" @click="openPicker(member.docId)">替换文档</button>
               </template>
               <h3 v-if="incoming.length">前置</h3>
               <button v-for="item in incoming" :key="edgeId(item)" class="tt-relation" @click="decisionView ? open(item.source === selected ? item.target : item.source) : selectEdge(edgeId(item))">
@@ -765,7 +775,10 @@ function confirmRemoval() {
               <h3 v-if="memberships.length > 1 || allScope">所属任务树</h3>
               <button v-for="item in (memberships.length > 1 || allScope ? memberships : [])" :key="item.id" class="tt-relation"
                 @click="selectMembership(item.id)">{{ item.name }}</button>
-              <button v-if="!decisionView" class="tt-btn tt-danger tt-remove" @click="openDialog('remove-node')">从这张树移除</button>
+              <template v-if="!decisionView">
+                <button class="tt-btn tt-danger tt-remove" :disabled="inheritedMember || !doc" @click="openDialog('remove-node')">从这张树移除</button>
+                <p v-if="inheritedMember" class="tt-hint">此节点由上级自动纳入，暂不支持单独移出；任务属性和依赖均保留。</p>
+              </template>
             </template>
             <template v-else-if="edge">
               <div class="tt-caption">{{ edge.hierarchy ? '旧版父子依赖覆盖' : '依赖详情' }}</div>
@@ -792,6 +805,7 @@ function confirmRemoval() {
           mode === 'add-request' ? '选择任务树' : replacement ? '替换文档' : '添加文档' }}</h2>
         <button class="tt-btn tt-icon-btn" aria-label="关闭" :disabled="busy" @click="closeDialog()">×</button>
       </header>
+      <p v-if="mode === 'pick' && replacement" class="tt-hint">索引未确认不代表原笔记已删除。选择后将替换当前树中的手动依赖，并把新文档显式加入本树。旧任务行及其自定义属性保留，不复制状态，也不会删除旧笔记。原文档 ID：{{ replacement }}</p>
       <p v-if="dialogError" role="alert" class="tt-alert">{{ dialogError }}</p>
       <section v-if="mode === 'maintenance'" class="tt-matrix-help">
         <p>先在所有设备停用旧插件，完成同步、核对数据并暂停同步。旧客户端仍可能覆盖任务。请仅在一台设备执行，验证后再逐台同步并升级。</p>

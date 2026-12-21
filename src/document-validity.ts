@@ -6,21 +6,21 @@ export interface DocumentValiditySource {
   query(ids: string[]): Promise<string[]>
 }
 
-export async function classifyDocuments(ids: string[], source: DocumentValiditySource) {
+export async function classifyDocuments(ids: string[], source: DocumentValiditySource, strict = false) {
   const unique = [...new Set(ids)]
   const result = new Map<string, DocumentValidity>(unique.map(id => [id, 'unknown']))
   if (!unique.length) return result
   let complete = false
-  try { complete = await source.prepare() } catch { return result }
+  try { complete = await source.prepare() } catch (error) { if (strict) throw error; return result }
   for (let offset = 0; offset < unique.length; offset += 250) {
     const batch = unique.slice(offset, offset + 250)
     try {
       const found = await source.query(batch)
       const allowed = new Set(batch)
-      if (new Set(found).size !== found.length || found.some(id => !allowed.has(id))) continue
+      if (new Set(found).size !== found.length || found.some(id => !allowed.has(id))) throw new Error('文档身份校验结果异常。')
       const present = new Set(found)
       for (const id of batch) result.set(id, present.has(id) ? 'exists' : complete ? 'deleted' : 'unknown')
-    } catch { /* Keep this whole batch unknown; retry on the next refresh. */ }
+    } catch (error) { if (strict) throw error /* otherwise leave this batch unknown */ }
   }
   return result
 }

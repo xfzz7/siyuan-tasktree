@@ -7,8 +7,8 @@ import {pathToFileURL} from 'node:url'
 if(process.env.TASKTREE_NATIVE_TEST!=='1'||!process.env.TASKTREE_TEST_ORIGIN) throw Error('Requires an empty disposable local instance')
 const target=new URL(process.env.TASKTREE_TEST_ORIGIN);if(!['127.0.0.1','localhost','[::1]'].includes(target.hostname)) throw Error('Only a local instance is supported')
 const temp=await mkdtemp(join(tmpdir(),'tasktree-conflict-'))
-await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts';export {readTreeDocuments} from './src/siyuan.ts';export {rows} from './src/av.ts';export {withSubtasks} from './src/graph.ts'",resolveDir:process.cwd()},outfile:join(temp,'bundle.mjs'),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
-const {avWorkspace,readTreeDocuments,rows,withSubtasks}=await import(pathToFileURL(join(temp,'bundle.mjs')).href)
+await build({stdin:{contents:"export {avWorkspace} from './src/av-workspace.ts';export {readTreeDocuments} from './src/siyuan.ts';export {nodeID,readDatabase,rows,textCell,transaction,updateCell} from './src/av.ts';export {createWorkspace} from './src/workspace.ts';export {withSubtasks} from './src/graph.ts'",resolveDir:process.cwd()},outfile:join(temp,'bundle.mjs'),bundle:true,platform:'node',format:'esm',logLevel:'silent'})
+const {avWorkspace,readTreeDocuments,createWorkspace,nodeID,readDatabase,rows,textCell,transaction,updateCell,withSubtasks}=await import(pathToFileURL(join(temp,'bundle.mjs')).href)
 const fetch0=globalThis.fetch;globalThis.fetch=(url,opts)=>fetch0(new URL(url,target.origin),opts)
 async function api(path,data={}) {for(let i=0;i<50;i++){const r=await (await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})).json();if(r.code===0)return r.data;if(r.data?.reason!=='indexUnavailable')throw Error(JSON.stringify(r));await new Promise(r=>setTimeout(r,200))}throw Error('not indexed')}
 if((await api('notebook/lsNotebooks')).notebooks.length!==0) throw Error('Requires an empty disposable workspace')
@@ -26,48 +26,63 @@ await api('transactions',{app:'test',session:'test',reqId:Date.now(),transaction
 let removed=await getRows();if(removed.some(x=>x.doc===child))throw Error('row not removed')
 const loaded=await store.load();docs=await readTreeDocuments([root]);await store.sync(loaded,docs,false);let after=await getRows()
 assert.ok(!after.some(x=>x.doc===child) && withSubtasks(loaded.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'reproject without restoring deleted source rows')
-loaded.trees[0].excluded=[child];await store.sync(loaded,docs,true)
-assert.ok(!withSubtasks(loaded.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'live projection honors temporary exclusion')
 const settings = async () => JSON.parse((await api('attr/getBlockAttrs',{id:store.dashboardID()}))['custom-tasktree-databases'])
 assert.equal(Object.hasOwn(await settings(), 'excluded'),false,'temporary exclusion is not stored')
 await api('attr/setBlockAttrs',{id:store.dashboardID(),attrs:{'custom-tasktree-databases':JSON.stringify({...await settings(),excluded:{[loaded.trees[0].id]:[child]},testUnrelatedKey:true})}})
 const refreshed=await store.load()
-assert.ok(withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'durable state re-enrolls the live child')
+assert.ok(withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'historical local exclusion is ignored; the live child remains enrolled')
 const checked=await settings()
 assert.equal(Object.hasOwn(checked, 'excluded'),true,'old exclusion key ignored without rewriting schema')
 assert.equal(checked.testUnrelatedKey,true,'unrelated configuration preserved')
 const original = refreshed.trees[0]
-const other = { ...original, id: '20261209000001-abcdefg', name: 'other' }
+const other = { ...original, id: '20261209000001-abcdefg', name: 'other', edges: [] }
+original.edges.push({ source: child, target: root, kind: 'soft' })
 refreshed.trees.push(other)
 await store.sync(refreshed,docs,true)
 await store.setStatus(child,'doing')
 await store.setAttribute(child,'importance','高')
 const taskID = (await getRows()).find(item=>item.doc===child)?.id
 assert.ok(taskID)
-const beforeRemoval = await store.load()
-beforeRemoval.trees[0].excluded = [child]
-await store.sync(beforeRemoval,await readTreeDocuments([root]),true)
-assert.equal((await getRows()).find(item=>item.doc===child)?.id,taskID,'another tree preserves the same task row')
-const stillDoing = await readTreeDocuments([root])
-await store.sync(beforeRemoval,stillDoing,false)
-assert.equal(stillDoing.get(child)?.status,'doing')
-assert.equal(stillDoing.get(child)?.attributes?.importance,'高')
+const calc = schema.calculation
+const calcChild = async () => [...rows(await readDatabase(calc)).values()]
+  .find(item => item.cells.get(calc.fields.document)?.text?.content === child)
+async function writeCustom(ref, row, content) {
+  const keyID = nodeID()
+  await api('av/addAttributeViewKey', { avID: ref.avID, keyID, keyName: 'Synthetic custom data', keyType: 'text',
+    keyIcon: '', previousKeyID: (await readDatabase(ref)).keyValues.at(-1).key.id })
+  await transaction([updateCell(ref, row, keyID, textCell(content))])
+  assert.equal(rows(await readDatabase(ref)).get(row.id)?.cells.get(keyID)?.text?.content, content)
+  return keyID
+}
+const sourceRow = rows(await readDatabase(schema.tasks)).get(taskID)
+const sourceCustomID = await writeCustom(schema.tasks, sourceRow, 'authoritative manual note')
+const calcRow = await calcChild()
+assert.ok(calcRow)
+const calcCustomID = await writeCustom(calc, calcRow, 'unrecoverable calculation-row annotation')
+const snapshotAll = () => Promise.all([schema.trees, schema.tasks, schema.edges, calc].map(readDatabase))
 
-const lastRemoval = await store.load()
-lastRemoval.trees.forEach(tree=>{ tree.excluded = [child] })
-await store.sync(lastRemoval,await readTreeDocuments([root]),true)
-assert.ok(!(await getRows()).some(item=>item.doc===child),'last-tree removal deletes the task row')
-assert.ok((await readTreeDocuments([root])).has(child),'last-tree removal does not delete the native document')
-await store.sync(lastRemoval,await readTreeDocuments([root]),false)
-assert.ok(!(await getRows()).some(item=>item.doc===child),'refresh does not recreate an excluded task in this run')
+const workspace = createWorkspace(store)
+await workspace.refresh()
+assert.equal(workspace.state.error, '')
+const beforeRemoval = await snapshotAll()
+await assert.rejects(workspace.removeNode(original.id, child), /自动纳入/)
+assert.deepEqual(await snapshotAll(), beforeRemoval, 'rejected action should not write to any native AV')
+const maliciousDraft = await store.load()
+maliciousDraft.trees.forEach(tree => { tree.excluded = [child] })
+await store.sync(maliciousDraft, await readTreeDocuments([root]), false)
+assert.deepEqual(await snapshotAll(), beforeRemoval, 'a background refresh must ignore local exclusions')
+await assert.rejects(store.sync(maliciousDraft, await readTreeDocuments([root]), true), /排除/)
+assert.deepEqual(await snapshotAll(), beforeRemoval, 'a malformed active draft must not reach native writes')
 
-const reloaded = await store.load()
-const readmitted = await readTreeDocuments([root])
-await store.sync(reloaded,readmitted,false)
-const newID = (await getRows()).find(item=>item.doc===child)?.id
-assert.ok(!newID,'fresh session projects without a source row')
-assert.equal(readmitted.get(child)?.status,'todo')
-assert.equal(readmitted.get(child)?.attributes?.importance,undefined)
+const independent = avWorkspace('siyuan-tasktree')
+const independentDraft = await independent.load()
+const sameSources = await readTreeDocuments([root])
+await independent.sync(independentDraft,sameSources,false)
+assert.equal(sameSources.get(child)?.status,'doing')
+assert.equal(sameSources.get(child)?.attributes?.importance,'高')
+assert.equal(rows(await readDatabase(schema.tasks)).get(taskID)?.cells.get(sourceCustomID)?.text?.content, 'authoritative manual note')
+assert.equal((await calcChild())?.id,calcRow.id)
+assert.equal(independentDraft.trees.find(tree=>tree.id===original.id)?.edges.length,1)
 // Two independent adapters, sharing only the real kernel. An old draft must
 // not overwrite a newer write, even when the edit is in another field.
 const concurrent = avWorkspace('siyuan-tasktree')
@@ -80,7 +95,7 @@ const latest = await readTreeDocuments([root])
 await concurrent.sync(fresh, latest, false)
 assert.equal(latest.get(child).attributes.duration, 35)
 assert.equal(latest.get(child).attributes.importance, '中')
-assert.equal(latest.get(child).status, 'todo')
+assert.equal(latest.get(child).status, 'doing')
 
 const transport = globalThis.fetch
 const counts = {}
@@ -102,4 +117,17 @@ try {
   await assert.rejects(concurrent.sync(snapshot, unchanged, true), /未完整应用/)
 } finally { globalThis.fetch = transport }
 assert.notEqual((await concurrent.load()).trees[0].name, 'Uncommitted')
-console.log(JSON.stringify({child,removedFromDatabase:true,reappeared:true,noStoredExclusions:true,lastTreeRemoval:true}));await rm(temp,{recursive:true,force:true})
+const remove = createWorkspace(concurrent)
+await remove.refresh()
+await remove.removeNode(original.id, root)
+assert.equal((await getRows()).find(item=>item.doc===child)?.id,taskID,'a legitimate removal preserves another tree membership')
+assert.ok((await concurrent.load()).trees.some(tree=>tree.id===other.id))
+await remove.removeNode(other.id, root)
+assert.ok(!(await getRows()).some(item=>item.doc===child),'the final explicit root removal retires the now-unassigned source row')
+assert.ok((await readTreeDocuments([root])).has(child),'source note remains')
+assert.ok(concurrent.calculationWarning().includes('自定义单元格'))
+assert.equal((await calcChild())?.id, calcRow.id, 'calculation-row identity is not recreated')
+assert.equal((await calcChild())?.cells.get(calcCustomID)?.text?.content, 'unrecoverable calculation-row annotation')
+console.log(JSON.stringify({ child, noStoredExclusions:true, temporaryRemovalRejected:true,
+  authoredAttributesAndEdgePreserved:true, lastExplicitRemoval:true, customCalcCellPreserved:true }))
+await rm(temp,{recursive:true,force:true})

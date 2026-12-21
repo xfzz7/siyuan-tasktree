@@ -286,3 +286,39 @@ test('failed maintenance cannot authorize a concurrent or subsequent refresh', a
   await model.refresh()
   deepStrictEqual(calls, [true, false, false])
 })
+
+test('removing an inherited task cannot send a lossy, instance-local exclusion to native storage', async t => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const root = '20261209000000-aaaaaaa', child = '20261209000000-bbbbbbb'
+  const notes = [
+    { id: root, content: 'Root', box: 'book', path: '/' + root + '.sy' },
+    { id: child, content: 'Child', box: 'book', path: '/' + root + '/' + child + '.sy' },
+  ]
+  globalThis.fetch = async (_url, options) => {
+    const { stmt } = JSON.parse(String(options?.body))
+    const data = stmt.includes('b.id IN') ? notes.filter(note => stmt.includes("'" + note.id + "'")) :
+      stmt.includes("b.id > ''") ? [notes[1]] : []
+    return Response.json({ code: 0, data })
+  }
+  const tree = { id: 'tree', name: 'Tree', nodes: [{ docId: root, title: 'Root', x: 0, y: 0 }],
+    edges: [{ source: child, target: root, kind: 'soft' }] }
+  const written: unknown[] = []
+  const model = createWorkspace({
+    async load() { return { version: 1, trees: [structuredClone(tree)] } },
+    async sync(workspace: unknown, _index: unknown, write: boolean) { if (write) written.push(workspace) },
+    dashboardID() { return '' },
+  })
+  for (const explicit of [false, true]) {
+    if (explicit) tree.nodes.push({ docId: child, title: 'Child', x: 0, y: 0 })
+    await model.refresh()
+    strictEqual(!!model.state.workspace.trees[0].nodes.find((node: { docId: string }) => node.docId === child)?.automatic, !explicit)
+    await model.removeNode('tree', child).then(() => { throw Error('Must refuse an unsafe exclusion') },
+      (error: Error) => { strictEqual(error.message.includes('自动纳入'), true) })
+    deepStrictEqual(written, [])
+    strictEqual(model.state.workspace.trees[0].edges.length, 1)
+  }
+  await model.removeNode('tree', root)
+  strictEqual(written.length, 1)
+  deepStrictEqual(written[0], { version: 1, trees: [{ ...tree, nodes: [tree.nodes[1]], edges: [] }] })
+})

@@ -38,6 +38,8 @@ export interface TaskTree {
   // Runtime-only conservative constraints from incomplete native hard edges.
   // A missing target means the affected member is unknown within this tree.
   unresolvedHard?: { id: string; target?: string }[]
+  // Only for projected, unconfirmed hard child overrides; never enroll inferred children.
+  uncertainChildOverrides?: { id: string; target: string }[]
   composition?: { source: string; target: string }[]
   collapsed?: string[]
   viewport?: Viewport
@@ -46,8 +48,9 @@ export interface TaskTree {
   childKinds?: Record<string, DependencyKind>
   // Runtime only: do not store these document IDs in the native schema.
   excluded?: string[]
-  // Last known hierarchy for unavailable automatic documents; never treated as live document data.
-  missingDocuments?: TaskDocument[]
+  // Runtime index diagnostics. Optional last-known/native ID paths may only
+  // add conservative blockers; these placeholders are not live membership.
+  missingDocuments?: (TaskDocument & { canReplace?: boolean })[]
   hiddenEdgeCount?: number
   // Suppression is visual only. A cycle must not unlock a task.
   hiddenHard?: Dependency[]
@@ -93,6 +96,11 @@ export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: 
       if (parent) addChild(parent, doc.id)
     }
   }
+  const uncertainChildren = new Map<string, Set<string>>()
+  for (const tree of trees ?? []) for (const {id, target} of tree.uncertainChildOverrides ?? []) {
+    if (!uncertainChildren.has(target)) uncertainChildren.set(target, new Set())
+    uncertainChildren.get(target)!.add(id)
+  }
   const result: Record<string, TaskAggregate> = {}
   const order = topologicalOrder(Object.keys(documents), children)
   if (!order) throw new Error('任务文档层级包含循环。')
@@ -100,7 +108,9 @@ export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: 
   for (const id of order.reverse()) {
     const nested = children.get(id)
     let total = 0, done = 0, doing = 0
-    if (nested?.size) {
+    if (nested?.size && !documents[id].missing) {
+      // An unavailable group is an unknown leaf for counting: completed visible
+      // descendants cannot certify that the whole (possibly partial) group is done.
       // Different trees can connect the same leaf both through an intermediate
       // task and directly to an ancestor. Count that document only once.
       const leaves = sharedDescendants ? new Set<string>() : undefined
@@ -118,8 +128,8 @@ export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: 
         uniqueLeaves.set(id, leaves)
         total = leaves.size
         for (const leaf of leaves) {
-          done += Number(!documents[leaf].missing && isComplete(documents[leaf].status))
-          doing += Number(!documents[leaf].missing && documents[leaf].status === 'doing')
+          done += Number(!!documents[leaf] && !documents[leaf].missing && isComplete(documents[leaf].status))
+          doing += Number(!!documents[leaf] && !documents[leaf].missing && documents[leaf].status === 'doing')
         }
       }
     } else {
@@ -128,8 +138,21 @@ export function aggregateTasks(documents: Record<string, TaskDocument>, trees?: 
       done = Number(!documents[id].missing && isComplete(documents[id].status))
       doing = Number(!documents[id].missing && documents[id].status === 'doing')
     }
+    const pending = uncertainChildren.get(id)
+    if (pending?.size && !documents[id].missing) {
+      if (!nested?.size) {
+        // The manual state of a presumed leaf cannot certify an unresolved group.
+        total = done = doing = 0
+        if (sharedDescendants) uniqueLeaves.set(id, new Set())
+      }
+      for (const child of pending) {
+        const marker = 'unconfirmed:' + child
+        if (!sharedDescendants || !uniqueLeaves.get(id)!.has(marker)) total++
+        if (sharedDescendants) uniqueLeaves.get(id)!.add(marker)
+      }
+    }
     const status: TaskStatus = done === total ? 'done' : done || doing ? 'doing' : 'todo'
-    result[id] = { total, done, doing, percent: total ? done / total * 100 : 0, status, composite: !!nested?.size }
+    result[id] = { total, done, doing, percent: total ? done / total * 100 : 0, status, composite: !!nested?.size || !!pending?.size }
   }
   return result
 }
@@ -279,7 +302,8 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
   const edges: Dependency[] = []
   const composition: { source: string; target: string }[] = []
   for (const doc of descendants) {
-    const parent = members.get(doc.ancestors!.at(-1)!)
+    const parent = members.get(doc.ancestors!.at(-1)!) ?? (doc.missing
+      ? members.get([...doc.ancestors!].reverse().find(id => members.has(id)) ?? '') : undefined)
     if (!parent || (tree.excluded?.includes(doc.id) && !roots.has(doc.id))) continue
     if (!members.has(doc.id)) {
       const saved = tree.childPositions?.[doc.id]
@@ -336,8 +360,17 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
     edges.push({ ...edge })
   }
   const projected = { ...tree, nodes: [...members.values()], edges, composition, hiddenEdgeCount, hiddenHard }
-  if (missingHard.length) projected.unresolvedHard = [...(tree.unresolvedHard ?? []),
-    ...missingHard.map(edge => ({ id: edge.source, target: edge.target }))]
+  const unknown = new Set(tree.missingDocuments?.filter(d => !liveIds.has(d.id)).map(d => d.id))
+  const missingOverrides = Object.entries(tree.childKinds ?? {}).flatMap(([pair, kind]) => {
+    const [target, source] = pair.split(':')
+    // No current path does not prove the old parent/child intent no longer
+    // applies. Block only its known target (and inherited dependants).
+    return kind === 'hard' && members.has(target) && unknown.has(source) && !overrides.has(source + ':' + target)
+      ? [{ id: source, target }] : []
+  })
+  if (missingOverrides.length) projected.uncertainChildOverrides = missingOverrides
+  if (missingHard.length || missingOverrides.length) projected.unresolvedHard = [...(tree.unresolvedHard ?? []),
+    ...missingHard.map(edge => ({ id: edge.source, target: edge.target })), ...missingOverrides]
   if (projected.layout?.key !== layoutKey(projected)) delete projected.layout
   return projected
 }

@@ -28,6 +28,7 @@ async function bundle(dir, name) {
   const outfile = join(tmp, name + '.mjs')
   const contents = `export { avWorkspace } from './src/av-workspace.ts'
     export { readTreeDocuments, request } from './src/siyuan.ts'
+    export { createWorkspace } from './src/workspace.ts'
     export * from './src/av.ts'`
   await build({ stdin: { contents, resolveDir: dir }, outfile, bundle: true, platform: 'node', format: 'esm' })
   return import(pathToFileURL(outfile).href)
@@ -36,14 +37,32 @@ async function bundle(dir, name) {
 const v2 = await bundle(old, 'old')
 const next = await bundle(process.cwd(), 'new')
 const { request, readDatabase, rows, readTreeDocuments, avWorkspace } = next
-let origin, inject, transactions = 0
+let origin, inject, sentOperations, transactions = 0
+const unindexed = new Set()
 const transport = globalThis.fetch
 globalThis.fetch = async (url, opts) => {
   const target = new URL(url, origin)
   assert.equal(target.origin, origin)
-  if (target.pathname === '/api/transactions') transactions++
+  if (target.pathname === '/api/transactions') {
+    transactions++
+    sentOperations?.push(...JSON.parse(opts.body).transactions.flatMap(t => t.doOperations))
+  }
   if (inject) await inject(target.pathname, opts)
-  return transport(target, opts)
+  const result = await transport(target, opts)
+  if (!unindexed.size || target.pathname !== '/api/query/sql' || !result.ok) return result
+  // Delay a known note's visibility to the plugin, without deleting real files
+  // or faking any kernel AV IO. Leave schema and other SQL paths untouched.
+  const { stmt } = JSON.parse(opts.body)
+  const count = stmt.startsWith('SELECT COUNT(*) AS count, group_concat(id)')
+  if (!count && !stmt.startsWith('SELECT b.id, b.content, b.hpath')) return result
+  const payload = await result.clone().json()
+  if (!Array.isArray(payload.data) || payload.code !== 0) return result
+  if (count) {
+    const ids = (payload.data[0].ids ?? '').split(',').filter(id => id && !unindexed.has(id))
+    payload.data[0].ids = ids.join(',') || null
+    payload.data[0].count = ids.length
+  } else payload.data = payload.data.filter(row => !unindexed.has(row.id))
+  return Response.json(payload)
 }
 
 const root = device => join(tmp, device, 'ws')
@@ -81,6 +100,7 @@ async function kernel(device, test) {
     await test()
   } finally {
     inject = undefined
+    unindexed.clear()
     if (ready) await request('system/exit', { force: false }).catch(() => {})
     if (!ready || await Promise.race([exited, delay(8000, 'timeout', { ref: false })]) === 'timeout') child.kill()
     await exited
@@ -126,7 +146,7 @@ async function indexed(ids) {
   }
   throw Error('fixture documents not indexed')
 }
-const readSchema = async () => JSON.parse((await request('attr/getBlockAttrs', { id: dashboard }))['custom-tasktree-databases'])
+const readSchema = async (id = dashboard) => JSON.parse((await request('attr/getBlockAttrs', { id }))['custom-tasktree-databases'])
 const refresh = async store => {
   const workspace = await store.load()
   const docs = await readTreeDocuments(workspace.trees.flatMap(t => t.nodes.map(n => n.docId)))
@@ -167,6 +187,11 @@ await kernel('empty', async () => {
   // A new/unsynced client is indistinguishable from an empty installation.
   await assert.rejects(avWorkspace(plugin).load(), /未找到 TaskTree|显式升级/)
   assert.deepEqual(await snapshot('empty'), {}, 'startup must not create authoritative AVs')
+  const first = avWorkspace(plugin)
+  assert.deepEqual((await first.load(true)).trees, [])
+  assert.equal((await readSchema(first.dashboardID())).nativeStorage, 3)
+  await assertStable('empty')
+  console.log('Explicit fresh V3 initialization; subsequent passive startup byte- and mtime-stable')
 })
 
 async function verifyIdentity(source, target, kind) {
@@ -372,4 +397,126 @@ await kernel('backup', async () => {
   assert.equal(docs.get(c).status, 'archived')
   assert.equal(docs.get(b).attributes.importance, '高')
   console.log('Isolated pre-upgrade data copy opened with 1.2.1')
+})
+
+
+await kernel('pc', async () => {
+  const store = avWorkspace(plugin)
+  const workspace = await store.load()
+  const independentDoc = await create('Independent task')
+  const replacement = await create('Replacement A')
+  const fallback = await create('Replacement without bound predecessor')
+  const otherTree = next.nodeID()
+  workspace.trees.push({ id: otherTree, name: 'Independent tree',
+    nodes: [node(independentDoc, 'Independent task')], edges: [] })
+  await store.sync(workspace, await indexed([a, b, c, independentDoc, replacement, fallback]), true)
+
+  const oldEdge = await verifyIdentity(a, b, '硬依赖')
+  const readTasks = async () => rows(await readDatabase(schema.tasks))
+  const readEdges = async () => rows(await readDatabase(schema.edges))
+  const boundRow = async id => [...(await readTasks()).values()].find(row => row.cells.get(schema.tasks.document)?.text?.content === id)
+  const sourceRow = await boundRow(a)
+  assert.ok(sourceRow, 'P1 fixture requires the original task binding')
+  await store.setAttribute(a, 'importance', '高')
+  const original = (await readTasks()).get(sourceRow.id)
+  const before = await snapshot('pc')
+  unindexed.add(a)
+  const model = next.createWorkspace(store)
+  try {
+    await model.refresh()
+    assert.equal(model.state.ready, true, model.state.error)
+    assert.deepEqual(sources(await snapshot('pc')), sources(before), 'passive startup changed authority')
+    const unchanged = await verifyIdentity(a, b, '硬依赖')
+    assert.deepEqual(unchanged, oldEdge, 'index delay must not rewrite durable identity')
+    const sourceContents = async ref => {
+      const db = JSON.parse(await readFile(join(data('pc'), avPath(ref)), 'utf8'))
+      // SiYuan 3.9.0's refreshRelatedSrcAvsInBlock may regenerate a
+      // related view's grouping cache after an explicit tree-title edit.
+      // Compare every other byte-value, including source rows and view settings.
+      for (const view of db.views ?? []) delete view.groupCreated
+      return db
+    }
+    const filesBeforeRename = new Map(await Promise.all([schema.tasks, schema.edges].map(async ref =>
+      [ref.avID, await sourceContents(ref)])))
+    sentOperations = []
+    await model.editTree(otherTree, tree => { tree.name = 'Renamed independent tree' })
+    const sourceOps = sentOperations.filter(op => op.avID !== schema.calculation.avID)
+    sentOperations = undefined
+    assert.deepEqual(sourceOps.map(op => [op.action, op.avID, op.rowID]),
+      [['updateAttrViewCell', schema.trees.avID, otherTree]], 'rename issued broad authoritative operations')
+    await model.refresh()
+    assert.equal(model.state.workspace.trees.find(tree => tree.id === otherTree)?.name, 'Renamed independent tree')
+    const afterUnrelated = await snapshot('pc')
+    for (const ref of [schema.tasks, schema.edges]) {
+      assert.deepEqual(await sourceContents(ref), filesBeforeRename.get(ref.avID),
+        'unrelated rename changed substance of another AV')
+    }
+    await assert.rejects(model.changeStatus(treeID, b, 'doing'), /硬依赖|文档|阻塞/)
+    await assert.rejects(model.addDocument(treeID, b, undefined, a))
+    assert.deepEqual(sources(await snapshot('pc')), sources(afterUnrelated), 'rejected operation mutated authority')
+
+    await model.changeStatus(otherTree, independentDoc, 'doing')
+    await model.refresh()
+    assert.equal(model.state.documents[independentDoc]?.status, 'doing')
+    assert.deepEqual(await verifyIdentity(a, b, '硬依赖'), oldEdge, 'unrelated status edit rewrote an anomalous edge')
+    await model.addDocument(treeID, replacement, undefined, a)
+    const updated = await verifyIdentity(replacement, b, '硬依赖')
+    assert.equal(updated.id, oldEdge.id, 'repair recreated the dependency instead of updating its identity')
+    assert.deepEqual((await readEdges()).get(updated.id), updated)
+    assert.deepEqual((await readTasks()).get(sourceRow.id)?.cells.get(schema.taskFields.importance),
+      original.cells.get(schema.taskFields.importance), 'repair destroyed original authored attributes')
+    unindexed.clear()
+    await model.refresh()
+    assert.ok((await indexed([a])).has(a), 'repair deleted original note')
+    assert.ok((await calculated()).has(replacement))
+    console.log('P1: hidden index entry, unrelated edit, blocked hard dependency, valid in-place repair')
+    console.log('P1 passive phase authority hashes', sources(before))
+
+    // Recreate the original sync symptom without deleting a note: the native
+    // task row and display relation are missing, but the durable edge remains.
+    const replacementRow = await boundRow(replacement)
+    assert.ok(replacementRow)
+    await next.transaction([
+      next.updateCell(schema.edges, updated, schema.edges.source, next.relationCell([])),
+      next.removeRows(schema.tasks, [replacementRow.id]),
+    ])
+    assert.equal(await boundRow(replacement), undefined)
+    const missingBinding = await snapshot('pc')
+    unindexed.add(replacement)
+    await model.refresh()
+    assert.deepEqual(sources(await snapshot('pc')), sources(missingBinding), 'passive refresh recreated a lost binding')
+    await assert.rejects(model.changeStatus(treeID, b, 'done'), /硬依赖|文档|阻塞/)
+    await model.addDocument(treeID, fallback, undefined, replacement)
+    assert.equal((await verifyIdentity(fallback, b, '硬依赖')).id, oldEdge.id)
+    assert.equal(await boundRow(replacement), undefined, 'repair resurrected old binding')
+    unindexed.clear()
+    await model.refresh()
+    assert.ok((await indexed([replacement])).has(replacement), 'repair deleted original note')
+    assert.ok((await calculated()).has(fallback))
+    console.log('P1: durable-only dependency repair, no automatic binding creation or original note deletion')
+    // A native source relation pointing at the calculation AV must stop
+    // even a calc-only transaction: SiYuan can update dependent views.
+    const reverseKey = next.nodeID()
+    const sourceRef = schema.tasks
+    await request('av/addAttributeViewKey', {
+      avID: sourceRef.avID, keyID: reverseKey, keyName: 'Synthetic reverse link',
+      keyType: 'relation', keyIcon: '', previousKeyID: next.primary(await readDatabase(sourceRef)).key.id,
+    })
+    await next.transaction([{ action: 'updateAttrViewColRelation', ...sourceRef, keyID: reverseKey,
+      id: schema.calculation.avID, isTwoWay: false, format: 'Synthetic reverse link', backRelationKeyID: next.nodeID() }])
+    assert.equal((await readDatabase(sourceRef)).keyValues.find(f => f.key.id === reverseKey)?.key.relation?.avID,
+      schema.calculation.avID)
+    const unsafeProjection = await snapshot('pc')
+    Date.now = () => realTime() + 2 * hour
+    transactions = 0
+    await model.refresh()
+    assert.match(store.calculationWarning(), /权威库不可关联任务计算库/)
+    assert.equal(transactions, 0, 'unsafe projection issued a transaction')
+    assert.deepEqual(await snapshot('pc'), unsafeProjection)
+    console.log('Reverse source-to-calculation relation prevented all automatic writes')
+  } finally {
+    Date.now = realTime
+    sentOperations = undefined
+    model.dispose()
+  }
 })

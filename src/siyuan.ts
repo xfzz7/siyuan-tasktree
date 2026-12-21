@@ -93,7 +93,7 @@ export async function readDocuments(ids: string[], legacy = false) {
 
 // Flush pending index operations before inspecting an ID batch. The aggregate
 // returns exactly one row, independent of SiYuan's configurable search limit.
-export async function documentValidity(ids: string[]) {
+export async function documentValidity(ids: string[], strict = false) {
   return classifyDocuments(ids, {
     async prepare() {
       await request('sqlite/flushTransaction', {})
@@ -116,7 +116,7 @@ export async function documentValidity(ids: string[]) {
       if (found.length !== result[0].count) throw new Error('思源文档校验结果不完整。')
       return found
     },
-  })
+  }, strict)
 }
 
 export async function readTreeDocuments(rootIds: string[], legacy = false) {
