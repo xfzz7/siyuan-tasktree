@@ -309,6 +309,10 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
   }
 
   const overrides = new Set(edges.map(edgeId))
+  // A durable hard dependency can arrive before its source membership.
+  // Keep it off the canvas but prevent premature execution of the target.
+  const missingHard = tree.edges.filter(edge => edge.kind === 'hard' && members.has(edge.target) &&
+    !members.has(edge.source) && !tree.excluded?.includes(edge.source))
   const manual = tree.edges.filter(edge => !overrides.has(edgeId(edge)) && members.has(edge.source) && members.has(edge.target))
   const hiddenHard: Dependency[] = []
   let hiddenEdgeCount = 0
@@ -332,6 +336,8 @@ export function withSubtasks(tree: TaskTree, documents: TaskDocument[]): TaskTre
     edges.push({ ...edge })
   }
   const projected = { ...tree, nodes: [...members.values()], edges, composition, hiddenEdgeCount, hiddenHard }
+  if (missingHard.length) projected.unresolvedHard = [...(tree.unresolvedHard ?? []),
+    ...missingHard.map(edge => ({ id: edge.source, target: edge.target }))]
   if (projected.layout?.key !== layoutKey(projected)) delete projected.layout
   return projected
 }

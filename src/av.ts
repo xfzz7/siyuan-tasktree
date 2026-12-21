@@ -16,6 +16,7 @@ export interface Cell {
   type: string
   isDetached?: boolean
   block?: { id?: string; content?: string; refSubtype?: string }
+  url?: { content: string }
   text?: { content: string }
   mSelect?: { content: string; color: string }[]
   relation?: { blockIDs: string[] }
@@ -30,6 +31,7 @@ export interface Field {
 }
 
 export interface Database {
+  id?: string
   name: string
   keyValues: Field[]
   views: {
@@ -52,8 +54,8 @@ export interface Database {
 export interface Column {
   id: string
   name: string
-  type: 'text' | 'select' | 'relation' | 'checkbox' | 'rollup' | 'date' | 'number'
-  options?: Option[]
+  type: 'text' | 'select' | 'relation' | 'checkbox' | 'rollup' | 'date' | 'number' | 'url' | 'mSelect'
+  options?: readonly Option[]
   target?: string
   rollup?: { relation: string; field: string }
 }
@@ -80,6 +82,7 @@ export async function transaction(operations: Operation[]) {
 
 export async function readDatabase(ref: DatabaseRef) {
   const { av } = await request<{ av: Database }>('av/getAttributeView', { id: ref.avID, blockID: ref.blockID })
+  if (av?.id !== undefined && av.id !== ref.avID) throw new Error('原生数据库 ID 与请求不一致，已停止操作。')
   if (!av?.keyValues?.length) throw new Error('无法读取 TaskTree 原生数据库。')
   return av
 }

@@ -1,5 +1,5 @@
 import { nodeID, readDatabase, transaction } from './av'
-import { saveSchema, schemaAttrs } from './av-schema'
+import { checkpoint, schemaAttrs, verifySchema } from './av-schema'
 import type { Schema } from './av-schema'
 import { request } from './siyuan'
 
@@ -33,129 +33,124 @@ async function viewClient() {
   return { call, close: () => fetch('/mcp', { method: 'DELETE', headers: { 'Mcp-Session-Id': session }, signal: AbortSignal.timeout(5000) }).catch(() => undefined) }
 }
 
-const names = { board: '执行看板', list: '下一步行动', calendar: '任务计划' } as const
-const layouts = { board: 'kanban', list: 'list', calendar: 'calendar' } as const
+type Fields = NonNullable<Schema['calculation']>['fields']
+type Entry = { id: string; done: boolean; created?: boolean }
+type Preset = {
+  name: string
+  layout: 'kanban' | 'list' | 'calendar' | 'table'
+  group?: string
+  filters?: unknown[]
+  sorts?: unknown[]
+  show?: string[]
+  hide?: string[]
+}
 
-// Persist IDs before creating anything. Completed entries are never recreated,
-// so user deletion and later customizations survive normal refreshes.
+function presets(f: Fields): Record<string, Preset> {
+  const select = (column: string, content: string, operator = '=') => ({ column, operator, value: { type: 'select', mSelect: [{ content }] } })
+  const checkbox = (column: string, checked: boolean) => ({ column, operator: '=', value: { type: 'checkbox', checkbox: { checked } } })
+  const asc = (column: string) => ({ column, order: 'ASC' })
+  const show = [f.link, f.effective, f.importance, f.due, f.duration]
+  return {
+    board: {
+      name: '执行看板', layout: 'kanban', group: f.board, show: [f.link],
+      hide: [f.document, f.explicit, f.execution, f.urgency, f.composite, f.manual, f.urgent],
+    },
+    list: {
+      name: '下一步行动', layout: 'list', show,
+      filters: [select(f.execution, '可执行'), checkbox(f.composite, false)],
+      sorts: [asc(f.urgency), asc(f.importance), asc(f.due)],
+    },
+    calendar: { name: '任务计划', layout: 'calendar', show: [f.link, f.due] },
+    blocked: { name: '被阻塞任务', layout: 'list', show: [...show, f.blockers], filters: [select(f.execution, '被阻塞')] },
+    urgent: { name: '紧急任务', layout: 'list', show: [...show, f.urgency], filters: [checkbox(f.urgent, true), select(f.execution, '不适用', '!=')], sorts: [asc(f.due)] },
+    priority: { name: '优先级', layout: 'list', show: [...show, f.priority], sorts: [{ column: f.priority, order: 'DESC' }, asc(f.due)] },
+    completed: { name: '已完成任务', layout: 'list', show, filters: [select(f.status, '已完成')] },
+    project: { name: '项目筛选', layout: 'table', group: f.effective },
+  }
+}
+
+type Filter = { column?: string; filters?: Filter[] }
+const hasFilters = (filters?: Filter[]): boolean => !!filters?.some(item => item.column || hasFilters(item.filters))
+
+// Only called by explicit setup. V2 view IDs refer to another database and
+// must survive unchanged, even when its defaults have been customized.
 export async function initializeDefaultViews(initial: Schema): Promise<Schema> {
+  if (!initial.calculation) throw new Error('任务计算库尚未就绪。')
+  const { avID, blockID, fields } = initial.calculation
+  const ref = { avID, blockID }
+  const defaults = presets(fields)
   let schema = initial
-  if (!schema.taskFields?.board) throw new Error('任务字段尚未就绪。')
-  if (!schema.defaultViews) {
-    const db = await readDatabase(schema.tasks)
-    const table = db.views.length === 1 ? db.views[0] : undefined
-    const filterLeaves = (filters: any[]): any[] => filters.flatMap(filter => filter.filters?.length ? filterLeaves(filter.filters) : filter.column ? [filter] : [])
-    if (table?.table && ['表格', 'Table'].includes(table.name) && table.pageSize === 50 && !table.hideAttrViewName && !table.sorts?.length && !table.group && !filterLeaves(table.filters ?? []).length &&
-      !table.conditionalColors?.length && table.table.columns.every(column => !column.hidden && !column.width && !column.pin && !column.wrap && !column.align)) {
-      const internal = [schema.tasks.document, schema.tasks.explicit, schema.taskFields.execution, schema.taskFields.blockers, schema.taskFields.urgency, schema.taskFields.composite, schema.taskFields.board]
-      await transaction([{ action: 'setAttrViewViewName', ...schema.tasks, id: table.id, data: '任务清单' },
-        ...internal.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: table.id, id, data: true }))])
-    }
-    schema = { ...schema, defaultViews: {
-      board: { id: nodeID(), done: false }, list: { id: nodeID(), done: false }, calendar: { id: nodeID(), done: false },
-    } }
-    await saveSchema(schema)
+  function withViews(entries: Record<string, Entry>): Schema {
+    return { ...schema, calculation: { ...schema.calculation!, views: { ...schema.calculation?.views, ...entries } } }
+  }
+  const missing = Object.keys(defaults).filter(key => !initial.calculation?.views?.[key])
+  if (missing.length) {
+    const ids = Object.fromEntries(missing.map(key => [key, { id: nodeID(), done: false }]))
+    schema = await checkpoint(schema, withViews(ids))
   }
   let client: Awaited<ReturnType<typeof viewClient>> | undefined
   try {
-    for (const kind of ['board', 'list', 'calendar'] as const) {
-      const entry = schema.defaultViews![kind]
+    for (const [kind, preset] of Object.entries(defaults)) {
+      const entry = schema.calculation!.views![kind]!
       if (entry.done) continue
-      let db = await readDatabase(schema.tasks)
+      const { name, layout, group, filters, sorts, show = [], hide = [] } = preset
+      const db = await readDatabase(ref)
       let view = db.views.find(item => item.id === entry.id)
       let created = false
-      const fields = schema.taskFields!
       if (!view && entry.created) {
-        // A previously created view has been removed. Treat this as user
-        // deletion even if its initial configuration was interrupted.
-        schema = { ...schema, defaultViews: { ...schema.defaultViews!, [kind]: { ...entry, done: true } } }
-        await saveSchema(schema)
+        // A user deleted this view before setup could finish.
+        schema = await checkpoint(schema, withViews({ [kind]: { ...entry, done: true } }))
         continue
       }
       if (!view) {
-        const matches = db.views.filter(candidate => candidate.name === names[kind])
+        const matches = db.views.filter(candidate => candidate.name === name)
         if (matches.length) {
-          // Older builds can leave a usable default view without its marker.
-          // Record an unambiguous, compatible view as already configured. Never
-          // edit it based on its name, wipe its options or switch the active view.
-          if (matches.length === 1 && matches[0].type === layouts[kind]) {
-            schema = { ...schema, defaultViews: { ...schema.defaultViews!, [kind]: { id: matches[0].id, done: true } } }
-            await saveSchema(schema)
+          if (matches.length === 1 && matches[0].type === layout) {
+            schema = await checkpoint(schema, withViews({ [kind]: { id: matches[0].id, done: true } }))
           }
-          // An ambiguous or incompatible name must not block other defaults.
           continue
         }
         client ??= await viewClient()
-        const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: schema.tasks.blockID })
-        const active = attrs['custom-sy-av-view'] || db.views[0]?.id
-        if (!active) throw new Error('无法确认任务清单当前视图。')
-        // Creation, initial presentation, and restoring the carrier are
-        // submitted together because SiYuan selects a newly added view.
-        const hidden = [schema.tasks.document, schema.tasks.explicit, fields.execution, fields.urgency, fields.composite]
-        const visible = kind === 'list' ? [schema.tasks.effective, fields.importance, fields.due, fields.duration] : kind === 'calendar' ? [fields.due] : []
-        const presentation = [
-          ...(kind === 'board' ? hidden.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: true })) : []),
-          ...visible.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: false })),
-          ...(kind === 'calendar' ? [{ action: 'setAttrViewCalendar', ...schema.tasks, viewID: entry.id, data: { dateKeyID: fields.scheduled, weekStart: 1 } }] : []),
-        ]
-        const marked = { ...schema, defaultViews: { ...schema.defaultViews!, [kind]: { ...entry, created: true } } }
+        const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: blockID })
+        // A recreated AV starts with a new table, while the carrier may
+        // still remember the active view of the lost file.
+        const selected = attrs['custom-sy-av-view']
+        const active = schema.v3Pending === 'rebuild' && !db.views.some(item => item.id === selected)
+          ? db.views[0]?.id : selected || db.views[0]?.id
+        if (!db.views.some(item => item.id === active)) throw new Error('无法确认任务计算库当前视图。')
+        const marked = withViews({ [kind]: { ...entry, created: true } })
+        await verifySchema(schema)
+        // Creating a view selects it. Restore the user's active view and mark
+        // creation together, so retries never resurrect a deleted view.
         await transaction([
-          { action: 'addAttrViewView', ...schema.tasks, id: entry.id, name: names[kind], layout: layouts[kind] },
-          ...presentation,
-          { action: 'setAttrViewBlockView', ...schema.tasks, id: active },
-          // SiYuan writes the database block immediately; load the document
-          // for setAttrs only afterward to avoid a stale transaction source.
+          { action: 'addAttrViewView', ...ref, id: entry.id, name, layout },
+          ...hide.map(id => ({ action: 'setAttrViewColHidden', ...ref, viewID: entry.id, id, data: true })),
+          ...show.map(id => ({ action: 'setAttrViewColHidden', ...ref, viewID: entry.id, id, data: false })),
+          ...(layout === 'calendar' ? [{ action: 'setAttrViewCalendar', ...ref, viewID: entry.id, data: { dateKeyID: fields.scheduled, weekStart: 1 } }] : []),
+          { action: 'setAttrViewBlockView', ...ref, id: active },
           { action: 'setAttrs', id: schema.docID, data: JSON.stringify(schemaAttrs(marked)) },
         ])
-        schema = marked
-        db = await readDatabase(schema.tasks)
-        view = db.views.find(item => item.id === entry.id)
-        if (!view) throw new Error(`创建原生视图「${names[kind]}」失败。`)
+        schema = await verifySchema(marked)
+        view = (await readDatabase(ref)).views.find(item => item.id === entry.id)
+        if (!view || (layout === 'calendar' && view.calendar?.settings?.dateKeyID !== fields.scheduled)) {
+          throw new Error(`创建原生视图「${name}」失败。`)
+        }
         created = true
       }
-      if (view.type !== layouts[kind]) throw new Error(`原生视图「${names[kind]}」布局已改变，已保留用户配置。`)
+      if (view.type !== layout) throw new Error(`原生视图「${name}」布局已改变，已保留用户配置。`)
       client ??= await viewClient()
-      const args = { id: schema.tasks.avID, blockID: schema.tasks.blockID, viewID: entry.id }
+      const args = { id: avID, blockID, viewID: entry.id }
       let info = await client.call({ action: 'view_get', ...args })
-      if (kind === 'board') {
-        // New kanban views choose the first select by default. Respect any
-        // other field a user chose while initialization was interrupted.
-        if ((created || !info.group?.field) && info.group?.field !== schema.tasks.status) {
-          info = await client.call({ action: 'view_group_set', ...args, revision: info.revision, group: { field: schema.tasks.status } })
-        }
-      } else if (kind === 'list') {
-        const leaves = (filters: any[]): any[] => filters.flatMap(filter => filter.filters?.length ? leaves(filter.filters) : filter.column ? [filter] : [])
-        if (!leaves(info.filters ?? []).length) {
-          info = await client.call({ action: 'view_filters_set', ...args, revision: info.revision, filters: [
-            { column: fields.execution, operator: '=', value: { type: 'select', mSelect: [{ content: '可执行' }] } },
-            { column: fields.composite, operator: '=', value: { type: 'checkbox', checkbox: { checked: false } } },
-          ] })
-        }
-        if (!info.sorts?.length) {
-          info = await client.call({ action: 'view_sorts_set', ...args, revision: info.revision, sorts: [
-            { column: fields.urgency, order: 'ASC' }, { column: fields.importance, order: 'ASC' }, { column: fields.due, order: 'ASC' },
-          ] })
-        }
-      } else {
-        const dateKey = view.calendar?.settings?.dateKeyID
-        // A different user-selected date field must never be replaced.
-        if (!created && (!dateKey || dateKey === db.keyValues.find(field => field.key.type === 'date')?.key.id) && dateKey !== fields.scheduled) await transaction([{ action: 'setAttrViewCalendar', ...schema.tasks, viewID: entry.id, data: { ...view.calendar?.settings, dateKeyID: fields.scheduled, weekStart: view.calendar?.settings?.weekStart ?? 1 } }])
+      if (group && (created || !info.group?.field) && info.group?.field !== group) {
+        info = await client.call({ action: 'view_group_set', ...args, revision: info.revision, group: { field: group } })
       }
-      const visible = kind === 'list' ? [schema.tasks.effective, fields.importance, fields.due, fields.duration] : kind === 'calendar' ? [fields.due] : []
-      const columns = kind === 'list' ? view.list?.columns : view.calendar?.columns
-      // Only change untouched defaults on an interrupted initialization. Once
-      // done, later refreshes never change the user's presentation settings.
-      if (!created && visible.length && visible.every(id => columns?.find(column => column.id === id)?.hidden)) {
-        await transaction(visible.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: false })))
+      if (filters && !hasFilters(info.filters)) {
+        info = await client.call({ action: 'view_filters_set', ...args, revision: info.revision, filters })
       }
-      if (kind === 'board') {
-        const hidden = [schema.tasks.document, schema.tasks.explicit, fields.execution, fields.urgency, fields.composite]
-        if (!created && hidden.every(id => view.kanban?.fields?.some(field => field.id === id && !field.hidden))) {
-          await transaction(hidden.map(id => ({ action: 'setAttrViewColHidden', ...schema.tasks, viewID: entry.id, id, data: true })))
-        }
+      if (sorts && !info.sorts?.length) {
+        await client.call({ action: 'view_sorts_set', ...args, revision: info.revision, sorts })
       }
-      schema = { ...schema, defaultViews: { ...schema.defaultViews!, [kind]: { ...schema.defaultViews![kind], done: true } } }
-      await saveSchema(schema)
+      schema = await checkpoint(schema, withViews({ [kind]: { ...schema.calculation!.views![kind]!, done: true } }))
     }
   } finally {
     await client?.close()

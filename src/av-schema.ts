@@ -1,4 +1,5 @@
 import { nodeID, primary, readDatabase, setupDatabase, transaction } from './av'
+import type { CalcFields } from './calculation'
 import type { DatabaseRef, Option } from './av'
 import { jsonFile, quote, readDirectory, request } from './siyuan'
 import { dashboardTitle, membershipLabel, originalDashboard } from './av-dashboard'
@@ -25,7 +26,13 @@ interface Schema {
   version: 1
   docID: string
   ready: boolean
-  nativeStorage?: 1 | 2
+  nativeStorage?: 1 | 2 | 3
+  v3Pending?: true | 'rebuild'
+  edgeTreeID?: string
+  calculation?: DatabaseRef & {
+    fields: CalcFields
+    views?: Partial<Record<string, { id: string; done: boolean; created?: boolean }>>
+  }
   legacyTreesMigrated?: true
   edgeDocuments?: { source: string; target: string }
   recovering?: boolean
@@ -78,7 +85,7 @@ export function parseSchema(docID: string, raw: string) {
   }
   if (schema.version !== 1 || schema.docID !== docID || typeof schema.ready !== 'boolean' ||
     (schema.recovering !== undefined && typeof schema.recovering !== 'boolean') ||
-    (schema.nativeStorage !== undefined && schema.nativeStorage !== 1 && schema.nativeStorage !== 2) ||
+    (schema.nativeStorage !== undefined && schema.nativeStorage !== 1 && schema.nativeStorage !== 2 && schema.nativeStorage !== 3) ||
     (schema.legacyTreesMigrated !== undefined && schema.legacyTreesMigrated !== true) ||
     (schema.edgeDocuments !== undefined && (!schema.edgeDocuments || typeof schema.edgeDocuments !== 'object' || !idPattern.test(schema.edgeDocuments.source) || !idPattern.test(schema.edgeDocuments.target) || schema.edgeDocuments.source === schema.edgeDocuments.target)) ||
     fields.some(key => !schema[key] || Object.keys(shape[key]).some(field =>
@@ -90,29 +97,37 @@ export function parseSchema(docID: string, raw: string) {
   const addresses = fields.flatMap(role => Object.keys(shape[role]).map(key =>
     (schema[role] as unknown as Record<string, string>)[key]))
   addresses.push(...Object.values(schema.taskFields ?? {}), ...Object.values(schema.edgeDocuments ?? {}))
+  if (schema.nativeStorage === 3) {
+    const calc = schema.calculation
+    if (!schema.ready || !schema.edgeDocuments || !schema.taskFields || !schema.edgeTreeID || !calc?.fields ||
+      (schema.v3Pending !== undefined && schema.v3Pending !== true && schema.v3Pending !== 'rebuild')) {
+      throw new Error('TaskTree V3 配置不完整。')
+    }
+    const keys = [...Object.keys(taskFieldSpecs), 'document', 'link', 'explicit', 'effective', 'status', 'manual', 'priority', 'urgent']
+    addresses.push(schema.edgeTreeID, calc.avID, calc.blockID, ...keys.map(key => calc.fields[key as keyof CalcFields]))
+    if (calc.views !== undefined) {
+      if (!calc.views || typeof calc.views !== 'object' || Array.isArray(calc.views)) throw new Error('计算库视图配置无效。')
+      for (const view of Object.values(calc.views)) {
+        if (!view || typeof view.done !== 'boolean' || (view.created !== undefined && typeof view.created !== 'boolean')) {
+          throw new Error('计算库视图配置无效。')
+        }
+        addresses.push(view.id)
+      }
+    }
+    if (addresses.some(address => typeof address !== 'string' || !idPattern.test(address))) throw new Error('TaskTree V3 字段地址无效。')
+  } else if (schema.calculation !== undefined || schema.edgeTreeID !== undefined || schema.v3Pending !== undefined) {
+    throw new Error('TaskTree 存储版本与计算库配置不匹配。')
+  }
   if (new Set(addresses).size !== addresses.length) throw new Error('TaskTree 数据库配置存在重复地址，已停止写入。')
-  const legacy = schema as Schema & { archived?: unknown; excluded?: unknown }
-  delete legacy.archived
-  delete legacy.excluded
+  // Preserve unrecognized historical metadata across explicit upgrades.
+  // It does not participate in membership or status calculations.
   return schema
 }
 
-export async function readSchema(docID: string, removeLegacyExclusions = false) {
+export async function readSchema(docID: string) {
   const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: docID })
   if (!attrs?.[schemaAttr]) throw new Error('TaskTree 数据库配置缺失。请检查数据库文档是否已打开或恢复。')
-  const raw = attrs[schemaAttr]
-  const schema = parseSchema(docID, raw)
-  if (removeLegacyExclusions) {
-    const stored = JSON.parse(raw)
-    if (Object.hasOwn(stored, 'excluded')) {
-      // Only remove the obsolete key; keep unrelated and newer settings as-is.
-      const beforeWrite = await request<Record<string, string>>('attr/getBlockAttrs', { id: docID })
-      if (beforeWrite?.[schemaAttr] !== raw) throw new Error('TaskTree 配置在刷新期间发生变化，请重试。')
-      delete stored.excluded
-      await request('attr/setBlockAttrs', { id: docID, attrs: { [schemaAttr]: JSON.stringify(stored) } })
-    }
-  }
-  return schema
+  return parseSchema(docID, attrs[schemaAttr])
 }
 
 // Older installations did not save a full backup. Identify orphaned AV files
@@ -228,6 +243,21 @@ export function schemaAttrs(schema: Schema) {
 
 export function saveSchema(schema: Schema) {
   return request('attr/setBlockAttrs', { id: schema.docID, attrs: schemaAttrs(schema) })
+}
+
+export async function verifySchema(expected: Schema): Promise<Schema> {
+  const attrs = await request<Record<string, string>>('attr/getBlockAttrs', { id: expected.docID })
+  const raw = attrs?.[schemaAttr]
+  if (!raw || JSON.stringify(JSON.parse(raw)) !== JSON.stringify(expected)) {
+    throw new Error('TaskTree 数据库配置发生变化，请检查同步和迁移状态。')
+  }
+  return expected
+}
+
+export async function checkpoint(previous: Schema, next: Schema) {
+  await verifySchema(previous)
+  await saveSchema(next)
+  return verifySchema(next)
 }
 
 // Save generated IDs before making changes so a failed migration can resume.

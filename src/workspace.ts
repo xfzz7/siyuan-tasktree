@@ -10,13 +10,16 @@ import { layoutGraph } from './layout'
 import { archivedTaskIds, withoutArchived } from './archive'
 import type { TaskAttributes } from './task-attributes'
 
+type Maintenance = boolean | 'replace-calculation'
+
 export interface Persistence {
-  load(): Promise<Workspace>
+  createAttributeRow(id: string): Promise<void>
+  load(maintenance?: Maintenance, exclusions?: Map<string, string[] | undefined>): Promise<Workspace>
   sync(workspace: Workspace, documents: Map<string, TaskDocument>, writeSources: boolean): Promise<void>
   setStatus(id: string, status: TaskStatus): Promise<void>
   setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]): Promise<void>
   dashboardID(): string
-  requestInitialization?(): void
+  calculationWarning?(): string
 }
 
 export function createWorkspace(storage: Persistence) {
@@ -96,11 +99,11 @@ export function createWorkspace(storage: Persistence) {
     state.workspace = applyViews({ ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) })
   }
 
-  async function loadDraft() {
-    const workspace = await storage.load()
-    ensureActive()
+  async function loadDraft(maintenance: Maintenance = false) {
     // Exclusions belong to this live workspace, not the native schema or AV.
     const previous = new Map(state.workspace.trees.map(tree => [tree.id, tree.excluded]))
+    const workspace = await storage.load(maintenance, previous)
+    ensureActive()
     for (const tree of workspace.trees) {
       const excluded = previous.get(tree.id)
       if (excluded?.length) tree.excluded = [...excluded]
@@ -108,14 +111,14 @@ export function createWorkspace(storage: Persistence) {
     return workspace
   }
 
-  async function load() {
-    const workspace = await loadDraft()
+  async function load(maintenance: Maintenance = false) {
+    const workspace = await loadDraft(maintenance)
     const documents = await documentIndex(workspace)
     ensureActive()
     await storage.sync(workspace, documents, false)
     publish(workspace, [...documents.values()])
     state.ready = true
-    state.error = ''
+    state.error = storage.calculationWarning?.() ?? ''
   }
 
   function refresh(): Promise<void> {
@@ -136,9 +139,9 @@ export function createWorkspace(storage: Persistence) {
     return refreshPending
   }
 
-  function initializeNewWorkspace() {
-    storage.requestInitialization?.()
-    return refresh()
+  function initializeNewWorkspace(replaceCalculation = false) {
+    // Never leave a permission flag for a later timer or queued refresh.
+    return serialize(() => load(replaceCalculation ? 'replace-calculation' : true))
   }
 
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
@@ -437,6 +440,15 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
+  function createAttributeRow(id: string) {
+    return serialize(async () => {
+      const draft = await loadDraft()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+      await storage.createAttributeRow(id)
+      await load()
+    })
+  }
+
   function changeAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
     return serialize(async () => {
       await storage.load()
@@ -446,7 +458,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, createAttributeRow, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>

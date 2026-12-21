@@ -67,7 +67,9 @@ const visibleError = computed(() => dismissedError.value ? '' : state.error)
 const busy = ref(false)
 const canvas = ref<InstanceType<typeof TaskCanvas>>()
 const dialog = ref<HTMLDialogElement>()
-const mode = ref<'tree' | 'rename' | 'pick' | 'add-request' | 'remove-node' | 'delete-tree' | 'matrix-help' | ''>('')
+const verifiedBackup = ref(false)
+const replaceCalculation = ref(false)
+const mode = ref<'tree' | 'rename' | 'pick' | 'add-request' | 'remove-node' | 'delete-tree' | 'matrix-help' | 'maintenance' | ''>('')
 const name = ref('')
 const search = ref('')
 const results = ref<TaskDocument[]>([])
@@ -328,6 +330,8 @@ async function openDialog(kind: typeof mode.value) {
   if (treeMenu.value) treeMenu.value.open = false
   pendingRemoval = kind === 'delete-tree' ? props.model.prepareRemoval(deletingTree.value!.id)
     : kind === 'remove-node' ? props.model.prepareRemoval(treeId.value, selected.value) : undefined
+  verifiedBackup.value = false
+  replaceCalculation.value = false
   mode.value = kind
   dialogError.value = ''
   if (kind !== 'pick') replacement.value = ''
@@ -464,6 +468,13 @@ function layout() {
   })
 }
 
+function createAttributeRow(id: string) {
+  void run(async () => {
+    await props.model.createAttributeRow(id)
+    openTaskList()
+  })
+}
+
 function openTaskList() {
   const id = props.model.dashboardID()
   if (id) props.openDocument(id)
@@ -558,6 +569,7 @@ function confirmRemoval() {
           </div>
           <div class="tt-menu-section">
             <button class="tt-menu-action" @click="model.refresh(); treeMenu && (treeMenu.open = false)">刷新文档</button>
+            <button class="tt-menu-action" @click="openDialog('maintenance')">初始化或维护 V3 数据库</button>
             <button v-if="state.ready" class="tt-menu-action" @click="openTaskList(); treeMenu && (treeMenu.open = false)">打开原生数据库 ↗</button>
           </div>
         </div>
@@ -615,6 +627,7 @@ function confirmRemoval() {
       </div>
       <div v-if="visibleError || notice || success || (!decisionView && (tree?.hiddenEdgeCount || deadlocked)) || state.workspace.readOnlyReason || matrixError" class="tt-notices">
         <p v-if="visibleError || notice" role="alert" class="tt-alert">{{ notice || visibleError }}
+          <button v-if="state.error.includes('V3')" class="tt-btn" @click="openDialog('maintenance')">维护数据库</button>
           <button class="tt-btn tt-icon-btn" aria-label="关闭提示" @click="notice ? notice = '' : dismissedError = true">×</button>
         </p>
         <p v-if="success" class="tt-confirmation" role="status"><span aria-hidden="true">✓</span>{{ success }}</p>
@@ -636,7 +649,7 @@ function confirmRemoval() {
         <p v-else-if="!state.error">正在读取任务树…</p>
         <button v-if="state.ready" class="tt-btn tt-primary" @click="openDialog('tree')">新建任务树</button>
         <button v-else-if="state.error" class="tt-btn" @click="model.refresh()">重新加载</button>
-        <button v-if="state.error.includes('未找到 TaskTree 工作空间')" class="tt-btn tt-primary" @click="model.initializeNewWorkspace()">确认已完成同步，初始化新工作空间</button>
+        <button v-if="state.error.includes('未找到 TaskTree 工作空间')" class="tt-btn tt-primary" @click="openDialog('maintenance')">初始化新工作空间</button>
       </div>
       <template v-else>
         <div class="tt-body" :data-layout="decisionView ? 'matrix' : 'tree'">
@@ -720,7 +733,9 @@ function confirmRemoval() {
                 <p v-if="doc.attributes?.scheduled" class="tt-hint">计划：{{ dateText(doc.attributes.scheduled.timestamp, doc.attributes.scheduled.hasTime) }}<template v-if="doc.attributes.scheduled.end !== undefined"> 至 {{ dateText(doc.attributes.scheduled.end, doc.attributes.scheduled.hasTime) }}</template></p>
                 <p v-if="!decisionView && doc.attributes?.due" class="tt-hint">截止：{{ dateText(doc.attributes.due.timestamp, doc.attributes.due.hasTime) }}</p>
                 <p v-if="doc.attributes?.duration !== undefined" class="tt-hint">预计耗时：{{ doc.attributes.duration >= 60 && doc.attributes.duration % 60 === 0 ? `${doc.attributes.duration / 60} 小时` : `${doc.attributes.duration} 分钟` }}</p>
-                <button class="tt-link tt-native-link" @click="openTaskList">原生任务清单 ↗</button>
+                <button v-if="doc.attributes" class="tt-link tt-native-link" @click="openTaskList">打开任务总库编辑属性 ↗</button>
+                <button v-else class="tt-link tt-native-link" :disabled="busy || !!state.workspace.readOnlyReason"
+                  @click="createAttributeRow(doc.id)">在任务总库创建属性行并打开 ↗</button>
                 <p v-if="execution?.global.status === 'blocked'" class="tt-hint">被阻塞</p>
                 <p v-for="blocker in execution?.global.blockers" :key="blocker.treeId + blocker.taskId" class="tt-hint">{{ blocker.treeName }}：{{ blocker.taskTitle }}</p>
               </template>
@@ -772,13 +787,23 @@ function confirmRemoval() {
     <dialog ref="dialog" class="tt-dialog" aria-labelledby="tt-dialog-heading"
       @cancel.prevent="!busy && closeDialog()">
       <header>
-        <h2 id="tt-dialog-heading">{{ mode === 'matrix-help' ? '如何读图' : mode === 'tree' ? '新建任务树' : mode === 'rename' ? '重命名任务树' :
+        <h2 id="tt-dialog-heading">{{ mode === 'maintenance' ? '初始化或维护 V3 数据库' : mode === 'matrix-help' ? '如何读图' : mode === 'tree' ? '新建任务树' : mode === 'rename' ? '重命名任务树' :
           mode === 'remove-node' ? '移除任务节点' : mode === 'delete-tree' ? '删除任务树' :
           mode === 'add-request' ? '选择任务树' : replacement ? '替换文档' : '添加文档' }}</h2>
         <button class="tt-btn tt-icon-btn" aria-label="关闭" :disabled="busy" @click="closeDialog()">×</button>
       </header>
       <p v-if="dialogError" role="alert" class="tt-alert">{{ dialogError }}</p>
-      <section v-if="mode === 'matrix-help'" class="tt-matrix-help">
+      <section v-if="mode === 'maintenance'" class="tt-matrix-help">
+        <p>先在所有设备停用旧插件，完成同步、核对数据并暂停同步。旧客户端仍可能覆盖任务。请仅在一台设备执行，验证后再逐台同步并升级。</p>
+        <p>此操作会创建或升级数据库，处理已迁移的旧文件。计算库缺失时将创建默认视图，原定制视图需从备份恢复。旧版状态原样保留，请核对组合任务。</p>
+        <p>请在工作台或任务总库编辑任务。计算库仅供查看，其中的修改会被刷新覆盖。</p>
+        <label v-if="state.ready && state.error.includes('任务计算库未更新')"><input type="checkbox" v-model="replaceCalculation" />
+          计算库已损坏且无法修复，另建计算库并保留旧库。新库使用默认视图。</label>
+        <label><input type="checkbox" v-model="verifiedBackup" /> 我已停用旧版、核对同步并验证完整工作空间备份可恢复，或这是全新空白工作空间。</label>
+        <button class="tt-btn tt-primary" :disabled="busy || !verifiedBackup"
+          @click="run(async () => { await model.initializeNewWorkspace(replaceCalculation); closeDialog() }, true)">确认并执行</button>
+      </section>
+      <section v-else-if="mode === 'matrix-help'" class="tt-matrix-help">
         <p><b>↑ 越高越重要</b> · {{ DECISION.importanceBoundary }} 分及以上在上半区，未评级单列在下方。</p>
         <p><b>→ 越右越紧迫</b> · 距截止不超过 {{ DECISION.urgencyBoundaryHours }} 小时（含逾期）在右半区，无截止单列在左侧。</p>
         <p>「原始」看自己填的值。「建议」先继承有效上级的人工评级、截止，再沿硬依赖择优。软依赖只提醒；建议不写入原生清单，也不改变阻塞状态。</p>

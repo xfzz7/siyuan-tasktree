@@ -74,7 +74,7 @@ test('unknown status never silently becomes todo and gets overwritten by aggrega
   assert.throws(() => readWorkspace(schema, data, {}), /状态/)
 })
 
-test('new parent of a completed child receives one final status write', async () => {
+test('new parent of a completed child keeps independent manual intent', async () => {
   const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
   const data = fixture([rowA],[rowB],docA)
   data.edges.keyValues.forEach(field => { field.values = [] })
@@ -88,5 +88,77 @@ test('new parent of a completed child receives one final status write', async ()
   const writes = planUpdates(schema,initial,draft,index,true,false).operations
     .filter((op:{keyID:string}) => op.keyID === 'status')
   assert.equal(writes.length,1)
-  assert.equal(writes[0].data.mSelect[0].content,'已完成')
+  assert.equal(writes[0].data.mSelect[0].content,'待办')
+})
+
+const v3 = { ...schema, nativeStorage: 3, edgeTreeID: 'treeID' }
+function independentEdge() {
+  const data = fixture([], [], docA)
+  data.edges.keyValues[1].values = []
+  data.edges.keyValues.push(field('treeID', 'text', [cell(edgeID, { text: { content: treeID } })]))
+  return data
+}
+test('V3 background planning emits no source writes even for incomplete rows', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = independentEdge()
+  const before = readWorkspace(v3, data, {})
+  assert.deepEqual(planUpdates(v3, before, before.workspace, new Map(docs.map(d => [d.id,d])), false, false).operations, [])
+})
+test('V3 keeps document identities when relations and a task row are absent', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = independentEdge()
+  data.tasks.keyValues[0].values.shift()
+  const before = readWorkspace(v3, data, {})
+  assert.deepEqual(before.workspace.trees[0].edges, [{ source:docA, target:docB, kind:'hard' }])
+  const draft = structuredClone(before.workspace)
+  draft.trees[0].name = 'Rename'
+  const ops = planUpdates(v3, before, draft, new Map(docs.map(d => [d.id,d])), true, false).operations
+  assert.ok(ops.every((op:any) => op.action === 'updateAttrViewCell' && op.rowID === treeID))
+})
+test('V3 adding a parent leaves automatic children in the projection only', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = independentEdge()
+  data.tasks.keyValues.forEach(f => { f.values = [] })
+  data.edges.keyValues.forEach(f => { f.values = [] })
+  const before = readWorkspace(v3, data, {})
+  const draft = structuredClone(before.workspace)
+  draft.trees[0].nodes.push({docId:docA,title:'A',x:0,y:0})
+  const index = new Map([[docA,docs[0]],[docB,{ ...docs[1], ancestors:[docA] }]])
+  const ops = planUpdates(v3, before, draft, index, true, false).operations
+  assert.deepEqual(ops.flatMap((op:any) => op.srcs?.map((s:any) => s.id) ?? []), [docA])
+})
+
+test('V3 missing source cannot unblock a hard successor or enroll a document', () => {
+  const data = independentEdge()
+  data.tasks.keyValues[0].values.shift()
+  const state = readWorkspace(v3, data, {})
+  const graph = withSubtasks(state.workspace.trees[0], docs.slice(1))
+  assert.deepEqual(graph.nodes.map(n => n.docId), [docB])
+  assert.equal(dependenciesFor(graph, docB, { [docB]: docs[1] }).hard.length, 1)
+})
+test('V3 final removal cannot delete a dormant edge in another tree', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = independentEdge()
+  const otherID = '20261209000000-ggggggg'
+  data.trees.keyValues[0].values.push(cell(otherID,{type:'block',block:{content:'other'}}))
+  data.edges.keyValues.at(-1)!.values[0].text.content = otherID
+  const before = readWorkspace(v3, data, {})
+  const draft = structuredClone(before.workspace)
+  draft.trees[0].nodes.shift()
+  const ops = planUpdates(v3,before,draft,new Map(docs.map(d => [d.id,d])),true,false).operations
+  assert.deepEqual(ops.flatMap((op:any) => op.srcIDs ?? []), [rowA])
+})
+test('legacy import retains automatic endpoints and their manual state without explicit enrollment', async () => {
+  const { planUpdates } = await import(pathToFileURL(join(dir, 'av.mjs')).href)
+  const data = independentEdge()
+  data.tasks.keyValues.forEach(f => { f.values = [] })
+  data.edges.keyValues.forEach(f => { f.values = [] })
+  const before = readWorkspace(schema, data, {})
+  const draft = structuredClone(before.workspace)
+  draft.trees[0].nodes.push({docId:docA,title:'A',x:0,y:0})
+  draft.trees[0].edges.push({source:docB,target:docA,kind:'soft'})
+  const index = new Map([[docA,docs[0]],[docB,{ ...docs[1], status:'doing', ancestors:[docA] }]])
+  const ops = planUpdates(schema, before, draft, index, true, true).operations
+  assert.equal(ops.filter((op:any) => op.keyID === 'explicit').length, 1)
+  assert.ok(ops.some((op:any) => op.keyID === 'status' && op.data.mSelect[0].content === '进行中'))
 })

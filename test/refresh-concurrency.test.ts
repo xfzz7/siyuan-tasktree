@@ -262,3 +262,27 @@ test('placing a new tree root uses visible boxes, not archived/last rows, and su
     deepStrictEqual(tree.edges, treeData().edges)
   } finally { globalThis.fetch = fn }
 })
+
+test('failed maintenance cannot authorize a concurrent or subsequent refresh', async () => {
+  const calls: unknown[] = []
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const model = createWorkspace({
+    async load(mode: unknown) {
+      calls.push(mode)
+      if (mode) {
+        await gate
+        throw Error('interrupted')
+      }
+      return { version: 1, trees: [] }
+    },
+    async sync(_w:unknown, _d:unknown, write:boolean) { strictEqual(write, false) },
+  })
+  const pending = model.initializeNewWorkspace().catch((error: Error) => error.message)
+  const refresh = model.refresh()
+  release()
+  strictEqual(await pending, 'interrupted')
+  await refresh
+  await model.refresh()
+  deepStrictEqual(calls, [true, false, false])
+})
