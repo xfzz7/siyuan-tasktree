@@ -49,11 +49,11 @@ if(process.env.TASKTREE_TEST_OLD_MARKER==='1') {
 const newer=next.avWorkspace('siyuan-tasktree')
 if(process.env.TASKTREE_TEST_UNVERIFIED_TREES==='1') {
  await put('trees.json','{unverified')
- await newer.load()
+ await assert.rejects(newer.load(true),/历史文件/)
  const entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
  assert.ok(obsolete.every(name=>entries.some(file=>file.name===name)),'unverified historical business data must block cleanup')
  const attrs=await api('attr/getBlockAttrs',{id:newer.dashboardID()})
- assert.notEqual(JSON.parse(attrs['custom-tasktree-databases']).nativeStorage,2)
+ assert.ok(![2,3].includes(JSON.parse(attrs['custom-tasktree-databases']).nativeStorage))
  await api('file/removeFile',{path:'/data/storage/petal/siyuan-tasktree/trees.json'})
 }
 if(process.env.TASKTREE_TEST_FAIL_CLEAN==='1') {
@@ -63,10 +63,10 @@ if(process.env.TASKTREE_TEST_FAIL_CLEAN==='1') {
   return String(url).includes('/api/file/removeFile') && ++removedFiles===2
    ? Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated cleanup failure'}),{headers:{'Content-Type':'application/json'}})) : before(url,opts)
  }
- try { await newer.load() } finally { globalThis.fetch=before }
+ try { await assert.rejects(newer.load(true),/历史文件/) } finally { globalThis.fetch=before }
  assert.equal(notifications,0,'retryable cleanup failures should not require user intervention')
  const attrs=await api('attr/getBlockAttrs',{id:newer.dashboardID()}), incomplete=JSON.parse(attrs['custom-tasktree-databases'])
- assert.notEqual(incomplete.nativeStorage,2,'partial cleanup must not be marked complete')
+ assert.ok(![2,3].includes(incomplete.nativeStorage),'partial cleanup must not be marked complete')
  const remaining=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
  assert.ok(remaining.some(item=>obsolete.includes(item.name)),'remaining files should survive interruption')
 }
@@ -75,14 +75,14 @@ if(process.env.TASKTREE_TEST_FAIL_FIELD==='1') {
  globalThis.fetch=(url,opts)=>String(url).includes('/api/av/addAttributeViewKey') && ++adds===2
   ? Promise.resolve(new Response(JSON.stringify({code:-1,msg:'simulated field failure'}),{headers:{'Content-Type':'application/json'}}))
   : fetchBeforeFailure(url,opts)
- try { await assert.rejects(newer.load(),/simulated field failure/) } finally { globalThis.fetch=fetchBeforeFailure }
+ try { await assert.rejects(newer.load(true),/simulated field failure/) } finally { globalThis.fetch=fetchBeforeFailure }
  const remaining=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'})
  assert.ok(obsolete.every(name=>remaining.some(file=>file.name===name)),'field failure must not clean legacy files')
 }
-let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
+let loaded=await newer.load(true);assert.equal(loaded.trees[0].nodes[0].docId,doc)
 const schemaAfterUpgrade=JSON.parse((await api('attr/getBlockAttrs',{id:newer.dashboardID()}))['custom-tasktree-databases'])
 assert.ok(schemaAfterUpgrade.edgeDocuments?.source && schemaAfterUpgrade.edgeDocuments?.target)
-assert.equal(schemaAfterUpgrade.nativeStorage,2,'unknown files must not block migration marker')
+assert.equal(schemaAfterUpgrade.nativeStorage,3,'unknown files must not block migration marker')
 let postMigrationReads=0;const scanFetch=globalThis.fetch
 globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree'))postMigrationReads++;return scanFetch(url,opts)}
 try { await next.avWorkspace('siyuan-tasktree').load();assert.equal(postMigrationReads,0,'unknown file must not trigger repeated scanning') } finally { globalThis.fetch=scanFetch }
@@ -117,7 +117,7 @@ for(const item of entries) if(!item.isDir)await api('file/removeFile',{path:'/da
 const restarted=next.avWorkspace('siyuan-tasktree');loaded=await restarted.load();assert.equal(loaded.trees.length,2);assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept]);assert.equal(loaded.trees[1].nodes[0].docId,doc)
 entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);assert.equal(entries?.length??0,0)
 const restartAttrs=await api('attr/getBlockAttrs',{id:restarted.dashboardID()})
-assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,2)
+assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,3)
 assert.deepEqual(JSON.parse(restartAttrs['custom-tasktree-databases']).edgeDocuments,schemaAfterUpgrade.edgeDocuments,'retries must reuse native field IDs')
 let legacyReads=0;const checkedFetch=globalThis.fetch
 globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree')) legacyReads++;return checkedFetch(url,opts)}
@@ -180,7 +180,7 @@ schema.ready=false
 await api('attr/setBlockAttrs',{id:dashboard,attrs:{'custom-tasktree-databases':JSON.stringify(schema)}})
 const missingPath=`/data/storage/av/${schema.tasks.avID}.json`
 await api('file/removeFile',{path:missingPath})
-await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /初始化状态不完整/)
+await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /V3 配置不完整/)
 const missingResponse=await fetch('/api/file/getFile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:missingPath})})
 assert.notEqual(missingResponse.status,200,'a missing AV must not be recreated')
 await rm(root, { recursive: true, force: true })

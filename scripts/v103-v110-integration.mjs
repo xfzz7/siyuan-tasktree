@@ -38,14 +38,14 @@ await api('transactions',{app:'test',session:'test',reqId:Date.now(),transaction
 const configuredView=(await api('av/getAttributeView',{id:oldSchema.edges.avID,blockID:oldSchema.edges.blockID})).av.views.find(view=>view.id===originalView.id)
 let entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);if (previousVersion === '1.0.3') assert.equal(entries?.length??0,0)
 const newer=next.avWorkspace('siyuan-tasktree')
-let loaded=await newer.load();assert.equal(loaded.trees[0].nodes[0].docId,doc)
+let loaded=await newer.load(true);assert.equal(loaded.trees[0].nodes[0].docId,doc)
 const schemaAfterUpgrade=JSON.parse((await api('attr/getBlockAttrs',{id:newer.dashboardID()}))['custom-tasktree-databases'])
 assert.equal(oldSchema.nativeStorage, previousVersion === '1.0.3' ? 2 : undefined, 'use the selected released storage format')
-assert.equal(schemaAfterUpgrade.nativeStorage, 2, 'converge to the v1.0.3 native storage marker')
+assert.equal(schemaAfterUpgrade.nativeStorage, 3, 'converge to the V3 native storage marker')
 assert.ok(schemaAfterUpgrade.edgeDocuments?.source && schemaAfterUpgrade.edgeDocuments?.target)
 assert.ok(schemaAfterUpgrade.taskFields?.importance && schemaAfterUpgrade.taskFields?.scheduled && schemaAfterUpgrade.taskFields?.board)
-const taskDB=(await api('av/getAttributeView',{id:schemaAfterUpgrade.tasks.avID,blockID:schemaAfterUpgrade.tasks.blockID})).av
-for(const key of ['board','list','calendar']) assert.ok(taskDB.views.some(view=>view.id===schemaAfterUpgrade.defaultViews?.[key]?.id),'expected native view '+key)
+const taskDB=(await api('av/getAttributeView',{id:schemaAfterUpgrade.calculation.avID,blockID:schemaAfterUpgrade.calculation.blockID})).av
+for(const key of ['board','list','calendar']) assert.ok(taskDB.views.some(view=>view.id===schemaAfterUpgrade.calculation.views?.[key]?.id),'expected native view '+key)
 const migratedEdges=(await api('av/getAttributeView',{id:schemaAfterUpgrade.edges.avID,blockID:schemaAfterUpgrade.edges.blockID})).av
 for(const id of Object.values(schemaAfterUpgrade.edgeDocuments)) assert.equal(migratedEdges.keyValues.filter(field=>field.key.id===id).length,1,'partial migration must not duplicate fields')
 const migratedView=migratedEdges.views.find(view=>view.id===originalView.id)
@@ -83,7 +83,7 @@ entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).c
 const restarted=next.avWorkspace('siyuan-tasktree');loaded=await restarted.load();assert.equal(loaded.trees.length,2);assert.deepEqual(loaded.trees[0].nodes.map(node=>node.docId),[kept]);assert.equal(loaded.trees[1].nodes[0].docId,doc)
 entries=await api('file/readDir',{path:'/data/storage/petal/siyuan-tasktree'}).catch(()=>[]);assert.equal(entries?.length??0,0)
 const restartAttrs=await api('attr/getBlockAttrs',{id:restarted.dashboardID()})
-assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,2)
+assert.equal(JSON.parse(restartAttrs['custom-tasktree-databases']).nativeStorage,3)
 assert.deepEqual(JSON.parse(restartAttrs['custom-tasktree-databases']).edgeDocuments,schemaAfterUpgrade.edgeDocuments,'retries must reuse native field IDs')
 let legacyReads=0;const checkedFetch=globalThis.fetch
 globalThis.fetch=(url,opts)=>{if(String(opts?.body).includes('/data/storage/petal/siyuan-tasktree')) legacyReads++;return checkedFetch(url,opts)}
@@ -145,7 +145,7 @@ schema.ready=false
 await api('attr/setBlockAttrs',{id:dashboard,attrs:{'custom-tasktree-databases':JSON.stringify(schema)}})
 const missingPath=`/data/storage/av/${schema.tasks.avID}.json`
 await api('file/removeFile',{path:missingPath})
-await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /初始化状态不完整/)
+await assert.rejects(next.avWorkspace('siyuan-tasktree').load(), /V3 配置不完整/)
 const missingResponse=await fetch('/api/file/getFile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:missingPath})})
 assert.notEqual(missingResponse.status,200,'a missing AV must not be recreated')
 if (process.env.TASKTREE_TEST_KERNEL_LOG) {
@@ -153,4 +153,4 @@ if (process.env.TASKTREE_TEST_KERNEL_LOG) {
   assert.doesNotMatch(log, /commit tx failed|restore transaction sources .* failed/, 'kernel must not report failed transactions')
 }
 await rm(root, { recursive: true, force: true })
-console.log(`PASS: real kernel v${previousVersion} → v1.1 upgrade, endpoints, views and read-only preservation after ambiguous deletion`)
+console.log(`PASS: real kernel v${previousVersion} → native V3 upgrade, endpoints, views and read-only preservation after ambiguous deletion`)

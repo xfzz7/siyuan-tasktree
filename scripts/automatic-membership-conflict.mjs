@@ -14,14 +14,18 @@ async function api(path,data={}) {for(let i=0;i<50;i++){const r=await (await fet
 if((await api('notebook/lsNotebooks')).notebooks.length!==0) throw Error('Requires an empty disposable workspace')
 const book=(await api('notebook/createNotebook',{name:'test'})).notebook.id
 const root=await api('filetree/createDocWithMd',{notebook:book,path:'/parent',markdown:'parent'}), child=await api('filetree/createDocWithMd',{notebook:book,path:'/parent/child',markdown:'child'})
-const store=avWorkspace('siyuan-tasktree');store.requestInitialization();const w=await store.load();let docs=await readTreeDocuments([root]); w.trees.push({id:'20261209000000-abcdefg',name:'test',nodes:[{docId:root,title:'parent',x:0,y:0}],edges:[]});await store.sync(w,docs,true)
+const store=avWorkspace('siyuan-tasktree');const w=await store.load(true);let docs=await readTreeDocuments([root]); w.trees.push({id:'20261209000000-abcdefg',name:'test',nodes:[{docId:root,title:'parent',x:0,y:0}],edges:[]});await store.sync(w,docs,true)
 const attrs=await api('attr/getBlockAttrs',{id:store.dashboardID()}),schema=JSON.parse(attrs['custom-tasktree-databases'])
 async function getRows(){let {av}=await api('av/getAttributeView',{id:schema.tasks.avID,blockID:schema.tasks.blockID});let prim=av.keyValues.find(x=>x.key.type==='block').key.id;return [...rows(av).values()].map(r=>({id:r.id,doc:r.cells.get(prim)?.block?.id}))}
+assert.ok(!(await getRows()).some(x=>x.doc===child),'automatically projected children have no source row')
+await store.createAttributeRow(child)
+assert.equal((await store.load()).trees[0].nodes.length,1,'creating a native attribute row does not enroll an explicit child')
+await store.setStatus(child,'done')
 let before=await getRows();const row=before.find(x=>x.doc===child);if(!row)throw Error('child was not enrolled: '+JSON.stringify(before))
 await api('transactions',{app:'test',session:'test',reqId:Date.now(),transactions:[{doOperations:[{action:'removeAttrViewBlock',...schema.tasks,srcIDs:[row.id]}]}]})
 let removed=await getRows();if(removed.some(x=>x.doc===child))throw Error('row not removed')
 const loaded=await store.load();docs=await readTreeDocuments([root]);await store.sync(loaded,docs,false);let after=await getRows()
-assert.ok(after.some(x=>x.doc===child),'a directly removed automatic descendant is re-enrolled from the live document hierarchy')
+assert.ok(!after.some(x=>x.doc===child) && withSubtasks(loaded.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'reproject without restoring deleted source rows')
 loaded.trees[0].excluded=[child];await store.sync(loaded,docs,true)
 assert.ok(!withSubtasks(loaded.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'live projection honors temporary exclusion')
 const settings = async () => JSON.parse((await api('attr/getBlockAttrs',{id:store.dashboardID()}))['custom-tasktree-databases'])
@@ -30,7 +34,7 @@ await api('attr/setBlockAttrs',{id:store.dashboardID(),attrs:{'custom-tasktree-d
 const refreshed=await store.load()
 assert.ok(withSubtasks(refreshed.trees[0],[...docs.values()]).nodes.some(node=>node.docId===child),'durable state re-enrolls the live child')
 const checked=await settings()
-assert.equal(Object.hasOwn(checked, 'excluded'),false,'old exclusion key removed')
+assert.equal(Object.hasOwn(checked, 'excluded'),true,'old exclusion key ignored without rewriting schema')
 assert.equal(checked.testUnrelatedKey,true,'unrelated configuration preserved')
 const original = refreshed.trees[0]
 const other = { ...original, id: '20261209000001-abcdefg', name: 'other' }
@@ -61,7 +65,7 @@ const reloaded = await store.load()
 const readmitted = await readTreeDocuments([root])
 await store.sync(reloaded,readmitted,false)
 const newID = (await getRows()).find(item=>item.doc===child)?.id
-assert.ok(newID && newID!==taskID,'fresh session creates a new row, not a restored row')
+assert.ok(!newID,'fresh session projects without a source row')
 assert.equal(readmitted.get(child)?.status,'todo')
 assert.equal(readmitted.get(child)?.attributes?.importance,undefined)
 // Two independent adapters, sharing only the real kernel. An old draft must
