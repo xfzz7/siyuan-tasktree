@@ -21,7 +21,11 @@ First, children take the highest rating and earliest deadline from themselves an
 
 ## Data and upgrades
 
-Back up your SiYuan workspace before upgrading. Native databases hold membership, dependencies, status and attributes. A document shares its status across trees. Archiving hides it globally and counts as completion. Removing its last membership removes the task row but keeps the document. Canvas positions, zoom and folds are temporary.
+Disable older plugins on every device, sync and verify your data, then pause sync. Back up the entire workspace and test recovery in isolation. Run V3 maintenance from the tree menu on one device with local MCP enabled. Retry interrupted setup from that menu. Review legacy aggregate states and links, then sync the upgraded device first. Pull and upgrade each remaining device before enabling the plugin. Offline older clients can still overwrite data. To roll back, stop sync everywhere, preserve newer edits and restore the complete pre-upgrade backup across devices.
+
+Use the workbench or source task table for edits. Automatic descendants get a source row only on explicit edits. Dependencies use the tree and both document IDs. The calculation database uses detached rows with links to the original notes. Its eight views cover board, next actions, blocked, urgent, priority, completed, project and calendar. Edits there, including card drags, can be overwritten. Avoid bindings, relations and automation. Legacy computed columns are frozen. Row refresh preserves custom views, but recovering a lost database with its custom views requires a backup.
+
+Native databases hold membership, dependencies, status and attributes. A document shares its status across trees. Archiving hides it globally and counts as completion. Removing its last membership removes the task row but keeps the document. Canvas positions, zoom and folds are temporary.
 
 Migration verifies native data before clearing obsolete files. If documents or database fields cannot be verified, check indexing, open notebooks and refresh before editing again. Avoid concurrent edits across devices. Native database edits can bypass workbench dependency checks.
 
