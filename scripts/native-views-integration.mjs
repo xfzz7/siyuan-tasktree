@@ -38,64 +38,99 @@ try {
     })
     await api('sqlite/flushTransaction')
   }
-  // No canvas or explicit initialization request in an empty workspace.
+  // Startup must leave even a brand-new workspace alone.
   if (starter === 'edited') {
     await assert.rejects(storage.load(), /未找到 TaskTree 工作空间/)
     assert.equal((await api('notebook/lsNotebooks')).notebooks.length, 1, 'do not create a second notebook')
     console.log('PASS do not bootstrap in a nonempty starter notebook')
     process.exitCode = 0
   } else {
-    const workspace = await storage.load()
+    await assert.rejects(storage.load(), /未找到 TaskTree 工作空间/)
+    assert.equal((await api('notebook/lsNotebooks')).notebooks.length, starter ? 1 : 0)
+    const workspace = await storage.load(true)
     const attrs = await api('attr/getBlockAttrs', { id: storage.dashboardID() })
     const schema = JSON.parse(attrs['custom-tasktree-databases'])
-    const database = () => api('av/getAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID }).then(result => result.av)
+    const { avID, blockID, fields, views } = schema.calculation
+    const source = await api('av/getAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID })
+    assert.ok(!source.av.views.some(view => view.name === '执行看板'), 'a fresh source AV should only expose editing views')
+    const database = () => api('av/getAttributeView', { id: avID, blockID }).then(result => result.av)
     let av = await database()
-    assert.equal(av.views.find(view => view.type === 'table')?.name, '任务清单')
-    for (const [key, name, type] of [['board', '执行看板', 'kanban'], ['list', '下一步行动', 'list'], ['calendar', '任务计划', 'calendar']]) {
-      const view = av.views.find(view => view.id === schema.defaultViews[key].id)
-      assert.equal(view?.name, name); assert.equal(view?.type, type); assert.equal(schema.defaultViews[key].done, true)
+    assert.ok(av.views.some(view => view.type === 'table'))
+    for (const [key, name, type] of [['board', '执行看板', 'kanban'], ['list', '下一步行动', 'list'], ['calendar', '任务计划', 'calendar'],
+      ['blocked', '被阻塞任务', 'list'], ['urgent', '紧急任务', 'list'], ['priority', '优先级', 'list'],
+      ['completed', '已完成任务', 'list'], ['project', '项目筛选', 'table']]) {
+      const view = av.views.find(view => view.id === views[key].id)
+      assert.equal(view?.name, name); assert.equal(view?.type, type); assert.equal(views[key].done, true)
     }
-    assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).group.field, schema.tasks.status)
-    assert.equal(av.views.find(view => view.id === schema.defaultViews.calendar.id).calendar.settings.dateKeyID, schema.taskFields.scheduled)
-    const list = av.views.find(view => view.id === schema.defaultViews.list.id)
+    assert.equal(av.views.find(view => view.id === views.board.id).group.field, fields.board)
+    assert.equal(av.views.find(view => view.id === views.calendar.id).calendar.settings.dateKeyID, fields.scheduled)
+    assert.equal(av.views.find(view => view.id === views.project.id).group.field, fields.effective)
+    assert.equal(av.views.find(view => view.id === views.priority.id).sorts[0].column, fields.priority)
+    const list = av.views.find(view => view.id === views.list.id)
     assert.equal(list.sorts.length, 3); assert.equal(list.filters[0].filters.length, 2)
-    const rendered = await api('av/renderAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID, viewID: list.id, page: 1, pageSize: 50 })
-    for (const id of [schema.tasks.effective, schema.taskFields.importance, schema.taskFields.due, schema.taskFields.duration]) assert.equal(rendered.view.columns.find(column => column.id === id).hidden, false)
+    const rendered = await api('av/renderAttributeView', { id: avID, blockID, viewID: list.id, page: 1, pageSize: 50 })
+    for (const id of [fields.effective, fields.importance, fields.due, fields.duration, fields.link]) assert.equal(rendered.view.columns.find(column => column.id === id).hidden, false)
     const book = (await api('notebook/createNotebook', { name: 'TaskTree integration fixture' })).notebook.id
     const first = await api('filetree/createDocWithMd', { notebook: book, path: '/A', markdown: 'A' })
     const second = await api('filetree/createDocWithMd', { notebook: book, path: '/B', markdown: 'B' })
     for (let i = 0; i < 80; i++) { if ((await api('query/sql', { stmt: `SELECT id FROM blocks WHERE id IN ('${first}','${second}')` }))?.length === 2) break; await new Promise(resolve => setTimeout(resolve, 100)) }
     workspace.trees.push({ id: '20261208120000-abcdefg', name: 'Test', nodes: [first, second].map(docId => ({ docId, title: docId, x: 0, y: 0 })), edges: [{ source: first, target: second, kind: 'hard' }] })
     let docs = await readTreeDocuments([first, second]); await storage.sync(workspace, docs, true)
-    const actionable = await api('av/renderAttributeView', { id: schema.tasks.avID, blockID: schema.tasks.blockID, viewID: list.id, page: 1, pageSize: 50 })
+    assert.equal(storage.calculationWarning(), '')
+    const actionable = await api('av/renderAttributeView', { id: avID, blockID, viewID: list.id, page: 1, pageSize: 50 })
     assert.equal(actionable.view.rows.length, 1, 'only the unblocked leaf should be shown')
+    const render = viewID => api('av/renderAttributeView', { id: avID, blockID, viewID, page: 1, pageSize: 50 }).then(r => r.view)
+    assert.equal((await render(views.blocked.id)).rows.length, 1)
+    assert.equal((await render(views.urgent.id)).rows.length, 0)
+    assert.equal((await render(views.completed.id)).rows.length, 0)
+    assert.equal((await render(views.priority.id)).rows.length, 2)
+    const group = (await render(views.project.id)).groups.find(group => group.name === 'Test')
+    assert.equal(group.rows.length, 2, 'detached rows are grouped by project')
+    const blocked = (await render(views.board.id)).groups.find(group => group.name === '被阻塞')
+    assert.equal(blocked.cards.length, 1)
+    assert.ok(blocked.cards[0].values.some(cell => cell.value.url?.content === 'siyuan://blocks/' + second))
     av = await database()
-    const boardCell = av.keyValues.find(field => field.key.id === schema.taskFields.board).values.find(value => value.mSelect?.[0]?.content === '被阻塞')
+    const boardCell = av.keyValues.find(field => field.key.id === fields.board).values.find(value => value.mSelect?.[0]?.content === '被阻塞')
     assert.ok(boardCell)
-    await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'updateAttrViewCell', ...schema.tasks, keyID: schema.taskFields.board, rowID: boardCell.blockID, id: boardCell.id, data: { type: 'select', mSelect: [{ content: '进行中', color: '3' }] } }] }] })
+    await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'updateAttrViewCell', avID, blockID, keyID: fields.board, rowID: boardCell.blockID, id: boardCell.id, data: { type: 'select', mSelect: [{ content: '进行中', color: '3' }] } }] }] })
+    await api('sqlite/flushTransaction')
     const refreshed = await storage.load(); docs = await readTreeDocuments([first, second]); await storage.sync(refreshed, docs, false)
-    av = await database(); assert.equal(av.keyValues.find(field => field.key.id === schema.taskFields.board).values.find(value => value.blockID === boardCell.blockID).mSelect[0].content, '被阻塞')
-    await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'removeAttrViewView', ...schema.tasks, id: schema.defaultViews.list.id }, { action: 'setAttrViewViewName', ...schema.tasks, id: schema.defaultViews.board.id, data: '我的看板' }] }] })
-    await storage.load(); av = await database(); assert.equal(av.views.some(view => view.id === schema.defaultViews.list.id), false); assert.equal(av.views.find(view => view.id === schema.defaultViews.board.id).name, '我的看板')
+    av = await database(); assert.equal(av.keyValues.find(field => field.key.id === fields.board).values.find(value => value.blockID === boardCell.blockID).mSelect[0].content, '被阻塞')
+    async function refresh() {
+      const fresh = await storage.load()
+      await storage.sync(fresh, await readTreeDocuments([first, second]), false)
+      assert.equal(storage.calculationWarning(), '')
+    }
+    await storage.setAttribute(first, 'due', { timestamp: Date.now() - 3600000, hasTime: true })
+    await refresh()
+    assert.equal((await render(views.urgent.id)).rows.length, 1)
+    await storage.setStatus(first, 'done')
+    await refresh()
+    assert.equal((await render(views.urgent.id)).rows.length, 0, 'completed tasks leave the urgent view')
+    assert.equal((await render(views.completed.id)).rows.length, 1)
+    assert.equal((await render(views.blocked.id)).rows.length, 0)
+    await api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations: [{ action: 'removeAttrViewView', avID, blockID, id: views.list.id }, { action: 'setAttrViewViewName', avID, blockID, id: views.board.id, data: '我的看板' }] }] })
+    await api('sqlite/flushTransaction')
+    await storage.load(true); av = await database(); assert.equal(av.views.some(view => view.id === views.list.id), false); assert.equal(av.views.find(view => view.id === views.board.id).name, '我的看板')
     if (process.env.TASKTREE_TEST_LEGACY_VIEW === '1') {
-      // Simulate a previous TaskTree build that already created a board,
-      // while its newer default-view metadata is not present in this workspace.
-      const boardId = schema.defaultViews.board.id
+      // Simulate an already-present board without default-view metadata.
+      const boardId = views.board.id
       const tx = (doOperations) => api('transactions', { app: 'test', session: 'test', reqId: Date.now(), transactions: [{ doOperations }] })
       await tx([
-        { action: 'setAttrViewViewName', ...schema.tasks, id: boardId, data: '执行看板' },
-        { action: 'removeAttrViewView', ...schema.tasks, id: schema.defaultViews.calendar.id },
-        { action: 'setAttrViewBlockView', ...schema.tasks, id: boardId },
+        { action: 'setAttrViewViewName', avID, blockID, id: boardId, data: '执行看板' },
+        { action: 'removeAttrViewView', avID, blockID, id: views.calendar.id },
+        { action: 'setAttrViewBlockView', avID, blockID, id: boardId },
       ])
+      await api('sqlite/flushTransaction')
       const oldBoard = structuredClone((await database()).views.find(view => view.id === boardId))
       const config = JSON.parse((await api('attr/getBlockAttrs', { id: schema.docID }))['custom-tasktree-databases'])
-      delete config.defaultViews
+      delete config.calculation.views
       await api('attr/setBlockAttrs', { id: schema.docID, attrs: { 'custom-tasktree-databases': JSON.stringify(config) } })
       const upgraded = avWorkspace('siyuan-tasktree')
-      await upgraded.load()
+      await upgraded.load(true)
       const current = JSON.parse((await api('attr/getBlockAttrs', { id: schema.docID }))['custom-tasktree-databases'])
-      assert.deepEqual(current.defaultViews.board, { id: boardId, done: true })
-      assert.equal((await api('attr/getBlockAttrs', { id: schema.tasks.blockID }))['custom-sy-av-view'], boardId)
+      assert.deepEqual(current.calculation.views.board, { id: boardId, done: true })
+      assert.equal((await api('attr/getBlockAttrs', { id: blockID }))['custom-sy-av-view'], boardId)
       const newViews = (await database()).views
       assert.deepEqual(newViews.find(view => view.id === boardId), oldBoard, 'existing board is unchanged')
       assert.equal(newViews.filter(view => view.name === '执行看板').length, 1)

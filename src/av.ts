@@ -16,6 +16,7 @@ export interface Cell {
   type: string
   isDetached?: boolean
   block?: { id?: string; content?: string; refSubtype?: string }
+  url?: { content: string }
   text?: { content: string }
   mSelect?: { content: string; color: string }[]
   relation?: { blockIDs: string[] }
@@ -30,6 +31,7 @@ export interface Field {
 }
 
 export interface Database {
+  id?: string
   name: string
   keyValues: Field[]
   views: {
@@ -52,8 +54,8 @@ export interface Database {
 export interface Column {
   id: string
   name: string
-  type: 'text' | 'select' | 'relation' | 'checkbox' | 'rollup' | 'date' | 'number'
-  options?: Option[]
+  type: 'text' | 'select' | 'relation' | 'checkbox' | 'rollup' | 'date' | 'number' | 'url' | 'mSelect'
+  options?: readonly Option[]
   target?: string
   rollup?: { relation: string; field: string }
 }
@@ -80,6 +82,7 @@ export async function transaction(operations: Operation[]) {
 
 export async function readDatabase(ref: DatabaseRef) {
   const { av } = await request<{ av: Database }>('av/getAttributeView', { id: ref.avID, blockID: ref.blockID })
+  if (av?.id !== undefined && av.id !== ref.avID) throw new Error('原生数据库 ID 与请求不一致，已停止操作。')
   if (!av?.keyValues?.length) throw new Error('无法读取 TaskTree 原生数据库。')
   return av
 }
@@ -92,7 +95,7 @@ export function appendDatabaseBlock(ref: DatabaseRef, docID: string) {
   })
 }
 
-export async function setupDatabase(ref: DatabaseRef, docID: string, name: string, columns: Column[]) {
+export async function setupDatabase(ref: DatabaseRef, docID: string, name: string, columns: Column[], freshFile = false) {
   const attached = await request<unknown[]>('query/sql', {
     stmt: `SELECT id FROM blocks WHERE id = '${ref.blockID}' AND root_id = '${docID}' AND type = 'av'`,
   })
@@ -108,7 +111,13 @@ export async function setupDatabase(ref: DatabaseRef, docID: string, name: strin
   const defaultColumn = database.keyValues.find(field =>
     field.key.type === 'select' && ['单选', 'Select'].includes(field.key.name) && !field.key.options?.length &&
     !field.values?.length && !columns.some(column => column.id === field.key.id))
-  if (defaultColumn) {
+  // An interrupted setup can return to an authored empty select named
+  // “单选”/“Select”. A matching title is not proof of provenance. Only
+  // discard SiYuan's empty bootstrap key if this call created the file AND
+  // the native AV still has its pristine primary + single-select shape.
+  if (freshFile && !attached?.length && defaultColumn && database.keyValues.length === 2 &&
+    database.keyValues.some(field => field.key.type === 'block' && !field.values?.length) &&
+    database.views.length === 1 && database.views[0].type === 'table') {
     await request('av/removeAttributeViewKey', { avID: ref.avID, keyID: defaultColumn.key.id, removeRelationDest: false })
   }
   let previousKeyID = primary(database).key.id

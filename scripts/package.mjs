@@ -7,7 +7,7 @@ const dist = fileURLToPath(new URL('../dist/', import.meta.url))
 const assets = ['plugin.json', 'README.md', 'README_en_US.md', 'icon.png', 'preview.jpg']
 if (existsSync(root + 'LICENSE')) assets.push('LICENSE')
 mkdirSync(dist + 'docs', { recursive: true })
-assets.push('docs/v1.2-decision-matrix.md')
+assets.push('docs/v1.2-decision-matrix.md', 'docs/native-v3.md')
 for (const file of assets) copyFileSync(root + file, dist + file)
 copyFileSync(root + 'node_modules/elkjs/LICENSE.md', dist + 'LICENSE-elkjs.md')
 const licenses = [

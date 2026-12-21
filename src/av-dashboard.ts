@@ -24,14 +24,14 @@ interface ChildBlock {
 type CopyPart = string | { strong: string }
 const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 const strong = (value: string) => ({ strong: value })
-const taskHelp = ['修改', strong('状态'), '，或按', strong(membershipLabel), '筛选任务。']
+const taskHelp = ['在这里修改人工状态和属性。原有计算列和旧看板已停止更新，请在', strong('任务计算库'), '查看有效归属和看板，计算库中的编辑会被覆盖。']
 const treeHelp = ['可在下方新建或重命名任务树。添加或移除任务请在', strong('TaskTree 工作台'), '操作。']
 const dependencyHelp = [
   ['按', strong('任务树'), '筛选，查看', strong('前置状态'), '。'],
   [strong('硬依赖'), '未完成前，工作台会阻止后续任务开始或完成。'],
   [strong('软依赖'), '未完成时，工作台会提示，后续任务仍可推进。'],
 ]
-const dashboardFooter = '文档层级变动后，刷新 TaskTree 工作台即可更新所属任务树和父子组成关系。'
+const dashboardFooter = '文档层级变动后，请刷新工作台。依赖身份由任务树和两端文档 ID 确定。'
 const blockAttrs = '<div class="protyle-attr" contenteditable="false"></div>'
 
 function blockDOM(id: string, parts: CopyPart[], heading = false) {
@@ -71,6 +71,7 @@ async function upgradeDashboardCopy(children: ChildBlock[], schema: Schema) {
     {
       block: byDatabase(tasks.blockID, -1),
       shipped: [
+        '修改**状态**，或按**所属任务树**筛选任务。',
         '在这里更新**状态**，按**所属任务树**筛选任务。要添加或移除任务，请打开 TaskTree 工作台。',
         '在这里改**状态**或**显式归属**。按**有效归属**和**状态**筛选任务。',
       ],
@@ -89,6 +90,7 @@ async function upgradeDashboardCopy(children: ChildBlock[], schema: Schema) {
     {
       block: byDatabase(edges.blockID, 1),
       shipped: [
+        '文档层级变动后，刷新 TaskTree 工作台即可更新所属任务树和父子组成关系。',
         '任务状态和前置依赖可在思源里编辑。所属任务树和有效边由 TaskTree 更新。',
         '停用插件后仍可编辑这三张表。有效归属和有效边会在 TaskTree 下次刷新时更新。',
       ],
@@ -179,7 +181,7 @@ export async function formatDashboard(schema: Schema) {
   addAfter(edges.blockID, id => blockDOM(id, [dashboardFooter]))
 
   const presentations = await Promise.all([
-    formatView(tasks, '任务清单', '任务', 252, { [tasks.status]: 116, [tasks.effective]: 226 }, tasks.document),
+    formatView(tasks, '任务清单', '任务', 252, { [tasks.status]: 116, [tasks.explicit]: 226 }, tasks.document),
     formatView(trees, '树清单', '任务树', 320, {}, trees.legacyID),
     formatView(edges, '依赖清单', '依赖', 112, {
       [edges.tree]: 190, [edges.source]: 170, [edges.target]: 170, [edges.kind]: 104,

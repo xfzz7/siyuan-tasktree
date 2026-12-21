@@ -1,6 +1,6 @@
 import { removalContext } from './membership'
 import { reactive } from 'vue'
-import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, replaceMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
+import { addDependency, aggregateTasks, dependenciesFor, edgeId, layoutKey, removeDependency, removeMember, saveNodePosition, withSubtasks, wouldCreateExecutionDeadlock } from './graph'
 import type { Dependency, DependencyKind, Point, TaskDocument, TaskStatus, TaskTree, Viewport, Workspace } from './graph'
 import { readDocuments, readTreeDocuments } from './siyuan'
 import { executionByTree } from './execution'
@@ -10,13 +10,17 @@ import { layoutGraph } from './layout'
 import { archivedTaskIds, withoutArchived } from './archive'
 import type { TaskAttributes } from './task-attributes'
 
+type Maintenance = boolean | 'replace-calculation'
+
 export interface Persistence {
-  load(): Promise<Workspace>
+  createAttributeRow(id: string): Promise<void>
+  load(maintenance?: Maintenance): Promise<Workspace>
+  replaceDocument(treeId: string, oldId: string, newId: string): Promise<void>
   sync(workspace: Workspace, documents: Map<string, TaskDocument>, writeSources: boolean): Promise<void>
   setStatus(id: string, status: TaskStatus): Promise<void>
   setAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]): Promise<void>
   dashboardID(): string
-  requestInitialization?(): void
+  calculationWarning?(): string
 }
 
 export function createWorkspace(storage: Persistence) {
@@ -96,26 +100,20 @@ export function createWorkspace(storage: Persistence) {
     state.workspace = applyViews({ ...workspace, trees: workspace.trees.map(tree => withSubtasks(tree, documents)) })
   }
 
-  async function loadDraft() {
-    const workspace = await storage.load()
+  async function loadDraft(maintenance: Maintenance = false) {
+    const workspace = await storage.load(maintenance)
     ensureActive()
-    // Exclusions belong to this live workspace, not the native schema or AV.
-    const previous = new Map(state.workspace.trees.map(tree => [tree.id, tree.excluded]))
-    for (const tree of workspace.trees) {
-      const excluded = previous.get(tree.id)
-      if (excluded?.length) tree.excluded = [...excluded]
-    }
     return workspace
   }
 
-  async function load() {
-    const workspace = await loadDraft()
+  async function load(maintenance: Maintenance = false) {
+    const workspace = await loadDraft(maintenance)
     const documents = await documentIndex(workspace)
     ensureActive()
     await storage.sync(workspace, documents, false)
     publish(workspace, [...documents.values()])
     state.ready = true
-    state.error = ''
+    state.error = storage.calculationWarning?.() ?? ''
   }
 
   function refresh(): Promise<void> {
@@ -128,7 +126,12 @@ export function createWorkspace(storage: Persistence) {
     // Coalesce hints while a pass is active, including hints during failure.
     refreshAgain = false
     refreshPending = serialize(load).catch(error => {
-      if (!disposed) state.error = error instanceof Error ? error.message : String(error)
+      if (!disposed) {
+        state.error = error instanceof Error ? error.message : String(error)
+        // Keep the last view visible, but do not present a failed structural
+        // read as a current, editable snapshot. Successful load replaces it.
+        state.workspace.readOnlyReason = state.error
+      }
     }).then(() => {
       refreshPending = undefined
       if (refreshAgain && !disposed) return refresh()
@@ -136,9 +139,16 @@ export function createWorkspace(storage: Persistence) {
     return refreshPending
   }
 
-  function initializeNewWorkspace() {
-    storage.requestInitialization?.()
-    return refresh()
+  function verifyWritable() {
+    return serialize(async () => {
+      const draft = await loadDraft()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+    })
+  }
+
+  function initializeNewWorkspace(replaceCalculation = false) {
+    // Never leave a permission flag for a later timer or queued refresh.
+    return serialize(() => load(replaceCalculation ? 'replace-calculation' : true))
   }
 
   function edit(change: (workspace: Workspace) => void | Promise<void>) {
@@ -211,10 +221,17 @@ export function createWorkspace(storage: Persistence) {
       }
       if (docId !== undefined) {
         const graph = graphs.find(tree => tree.id === treeId)!
-        if (!graph.nodes.some(node => node.docId === docId)) throw new Error('这张任务树中已没有该节点。')
+        const node = graph.nodes.find(node => node.docId === docId)
+        if (!node) throw new Error('这张任务树中已没有该节点。')
         const tree = draft.trees.find(tree => tree.id === treeId)!
+        const ancestors = new Set(index.get(docId)?.ancestors)
+        // Even an explicit member can be inherited through another root. A
+        // local-only exclusion would let it reappear elsewhere after we had
+        // already retired its native attributes and dependent relations.
+        if (node.automatic || tree.nodes.some(member => ancestors.has(member.docId))) {
+          throw new Error('自动纳入的子任务暂不支持从此树单独移除；已保留任务属性和依赖。')
+        }
         removeMember(tree, docId)
-        if (!tree.excluded?.includes(docId)) (tree.excluded ??= []).push(docId)
       } else {
         draft.trees = draft.trees.filter(tree => tree.id !== treeId)
       }
@@ -354,20 +371,15 @@ export function createWorkspace(storage: Persistence) {
   }
 
   async function addDocument(treeId: string, id: string, point?: Point, replacement?: string) {
+    if (replacement) return serialize(async () => {
+      await loadDraft()
+      await storage.replaceDocument(treeId, replacement, id)
+      await load()
+    })
     const [doc] = await readDocuments([id])
     if (!doc) throw new Error('找不到这篇思源文档。')
-    await editGraph(treeId, async (tree, graph, documents) => {
-      if (replacement) {
-        if (documents.has(replacement)) throw new Error('原文档已恢复，请刷新后重试。')
-        replaceMember(tree, graph, replacement, doc)
-        return
-      }
+    await editTree(treeId, tree => {
       if (tree.nodes.some(node => node.docId === id)) return
-      if (tree.excluded?.length) {
-        const subtree = await readTreeDocuments([id])
-        if (!subtree.has(id)) throw new Error('找不到这篇思源文档，请刷新后重试。')
-        tree.excluded = tree.excluded.filter(item => !subtree.has(item))
-      }
       const position = point ?? { x: 0, y: 0 }
       tree.nodes.push({ docId: id, title: doc.title, ...position })
     })
@@ -437,6 +449,15 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
+  function createAttributeRow(id: string) {
+    return serialize(async () => {
+      const draft = await loadDraft()
+      if (draft.readOnlyReason) throw new Error(draft.readOnlyReason)
+      await storage.createAttributeRow(id)
+      await load()
+    })
+  }
+
   function changeAttribute(id: string, field: keyof TaskAttributes, value: TaskAttributes[keyof TaskAttributes]) {
     return serialize(async () => {
       await storage.load()
@@ -446,7 +467,7 @@ export function createWorkspace(storage: Persistence) {
     })
   }
 
-  return { state, dispose, dashboardID: storage.dashboardID, refresh, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
+  return { state, dispose, dashboardID: storage.dashboardID, refresh, verifyWritable, initializeNewWorkspace, edit, editTree, addDocument, placeAddedRoot, changeStatus, changeArchived, createAttributeRow, changeAttribute, connect, setEdgeKind, deleteEdge, prepareRemoval, removeNode, moveNode, moveNodes, setCollapsed, setAllCollapsed, setViewport, initializeView, clearViews, arrange, isArranging: (id: string) => arrangements.has(id) }
 }
 
 export type TaskWorkspace = ReturnType<typeof createWorkspace>
