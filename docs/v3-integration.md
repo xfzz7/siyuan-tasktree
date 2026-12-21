@@ -128,3 +128,5 @@ Isolated pre-upgrade data copy opened with 1.2.1
 ![桌面浏览器工作台](images/v3-desktop.png)
 
 [移动浏览器模拟截图](images/v3-mobile.png)
+
+轻触 B 打开[任务详情](images/v3-mobile-detail.png)，前置列表显示 A 为硬依赖，C 为软依赖。B 的阻塞原因指向 A，「进行中」与「已完成」按钮均禁用，打开详情未改变文件快照。
