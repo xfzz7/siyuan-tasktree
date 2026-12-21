@@ -103,7 +103,7 @@ async function ensureCalculation(schema: Schema, exists: boolean, attached: bool
   const ref = { avID, blockID }
   const specs = columns(calc)
   if (!exists) {
-    await setupDatabase(ref, schema.docID, 'TaskTree 任务计算库（只读展示，编辑会被覆盖）', specs)
+    await setupDatabase(ref, schema.docID, 'TaskTree 任务计算库（只读展示，编辑会被覆盖）', specs, true)
   } else {
     // Never re-run setupDatabase on an existing AV. In particular it removes
     // the empty default select, which could have been added by the user.
@@ -158,11 +158,14 @@ export async function migrateV3(initial: Schema, replaceCalculation = false): Pr
   parseSchema(initial.docID, JSON.stringify(planned))
   const data = await sources(planned)
   const attached = exists && await inspectCalculation(calculation)
+  // A replaced or reattached carrier lands at the bottom. Invalidate the
+  // old layout revision before mutation so an interrupted rebuild can resume.
+  if (initial.presentationRevision && (!exists || !attached)) delete planned.presentationRevision
   const addedKey = upgrading ? treeKey : undefined
   const baseline = fingerprint(data, addedKey)
   const { expected, unresolved } = treeIDs(planned, data)
   // Repeating maintenance on an intact V3 installation must be a no-op.
-  let schema = upgrading || !exists ? await checkpoint(initial, planned) : await verifySchema(initial)
+  let schema = upgrading || !exists || (!attached && initial.presentationRevision) ? await checkpoint(initial, planned) : await verifySchema(initial)
   if (upgrading) await migrateTreeIDs(schema, data, expected, baseline)
   await ensureCalculation(schema, exists, attached)
   schema = await initializeDefaultViews(schema)

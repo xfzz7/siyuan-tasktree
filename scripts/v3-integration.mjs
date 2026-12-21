@@ -17,12 +17,18 @@ const tmp = await mkdtemp(join(tmpdir(), 'tasktree-v3-'))
 console.log('Generated workspaces and evidence:', tmp)
 const plugin = 'siyuan-tasktree'
 const baseline = '80d73228314ffbafd2b611058482118785cb0905'
-const old = join(tmp, 'v2')
-await mkdir(old)
-execFileSync('tar', ['-x', '-C', old], {
-  input: execFileSync('git', ['archive', baseline, 'src'], { maxBuffer: 20e6 }),
-})
-await symlink(resolve('node_modules'), join(old, 'node_modules'))
+const prePresentation = 'b3ed49e97880b06a5e2d0cf360167b4018296058'
+async function archivedSource(name, revision) {
+  const dir = join(tmp, name)
+  await mkdir(dir)
+  execFileSync('tar', ['-x', '-C', dir], {
+    input: execFileSync('git', ['archive', revision, 'src'], { maxBuffer: 20e6 }),
+  })
+  await symlink(resolve('node_modules'), join(dir, 'node_modules'))
+  return dir
+}
+const old = await archivedSource('v2', baseline)
+const v3old = await archivedSource('v3old', prePresentation)
 
 async function bundle(dir, name) {
   const outfile = join(tmp, name + '.mjs')
@@ -35,6 +41,7 @@ async function bundle(dir, name) {
 }
 
 const v2 = await bundle(old, 'old')
+const priorV3 = await bundle(v3old, 'priorV3')
 const next = await bundle(process.cwd(), 'new')
 const { request, readDatabase, rows, readTreeDocuments, avWorkspace } = next
 let origin, inject, sentOperations, transactions = 0
@@ -121,12 +128,44 @@ async function snapshot(device) {
 }
 
 const avPath = ref => 'storage/av/' + ref.avID + '.json'
+async function dashboardLayout(config) {
+  const { trees, tasks, calculation, edges } = config
+  const order = [trees, tasks, calculation, edges].map(ref => ref.blockID)
+  const children = await request('block/getChildBlocks', { id: config.docID })
+  assert.deepEqual(children.filter(block => order.includes(block.id)).map(block => block.id), order)
+  return children
+}
+
+async function checkSourcePresentation(previous, upgraded, beforeAV, customKey) {
+  for (const role of ['trees', 'tasks', 'edges']) assert.deepEqual(previous[role], upgraded[role])
+  const current = await readDatabase(upgraded.tasks)
+  const { editorID, done } = upgraded.sourcePresentation
+  assert.equal(done, true)
+  assert.equal(upgraded.presentationRevision, 1)
+  const oldViews = current.views.filter(view => view.id !== editorID)
+  assert.deepEqual(current.keyValues, beforeAV.keyValues, 'legacy and authored columns, IDs and cell values must be unchanged')
+  assert.deepEqual(oldViews, beforeAV.views, 'including width customizations and user-created views')
+  const editor = current.views.find(view => view.id === editorID)
+  assert.ok(editor?.table)
+  const checked = new Map(editor.table.columns.map(col => [col.id, !!col.hidden]))
+  const { tasks, taskFields: keys } = upgraded
+  for (const frozen of [tasks.effective, tasks.document, keys.execution, keys.board, keys.urgency, keys.blockers, keys.composite]) {
+    assert.equal(checked.get(frozen), true, 'only the new editing view hides the frozen column')
+  }
+  for (const authoritative of [tasks.status, tasks.explicit, keys.importance, keys.scheduled, keys.due, keys.duration, customKey]) {
+    assert.equal(checked.get(authoritative), false, 'the new view must keep authority and user fields visible')
+  }
+  const attrs = await request('attr/getBlockAttrs', { id: tasks.blockID })
+  assert.equal(attrs['custom-sy-av-view'], editorID, 'safe editor initially selected')
+  await dashboardLayout(upgraded)
+}
+
 const realTime = Date.now
 const now = realTime()
 const hour = 3600000
 const node = (docId, title) => ({ docId, title, x: 0, y: 0 })
 const treeID = '20261210000000-abcdefg'
-let a, b, c, notebook, dashboard, schema
+let a, b, c, notebook, dashboard, schema, customKey
 async function create(path) {
   for (let i = 0; ; i++) {
     try {
@@ -180,8 +219,29 @@ await kernel('pc', async () => {
   console.log('V2 task file at +0h and +2h', before[file], after[file])
   Date.now = realTime
   await refresh(store)
+  const ref = schema.tasks
+  const av = await readDatabase(ref)
+  customKey = next.nodeID()
+  // A same-label but different-ID user column must not be treated as legacy.
+  const customLabel = av.keyValues.find(field => field.key.id === schema.taskFields.blockers).key.name
+  await request('av/addAttributeViewKey', {
+    ...ref, keyID: customKey, keyName: customLabel, keyType: 'text',
+    keyIcon: '', previousKeyID: av.keyValues.at(-1).key.id,
+  })
+  const item = [...rows(await readDatabase(ref)).values()].find(row => row.cells.get(ref.document)?.text?.content === b)
+  const customView = next.nodeID()
+  await next.transaction([
+    { action: 'addAttrViewView', ...ref, id: customView, name: '用户另建的视图', layout: 'table' },
+    { action: 'setAttrViewColsWidth', ...ref, viewID: customView, data: { [customKey]: '305px' } },
+    { action: 'setAttrViewViewName', ...ref, id: schema.defaultViews.board.id, data: '用户修改过的执行看板' },
+    next.updateCell(ref, item, customKey, next.textCell('用户自定义值')),
+  ])
+  const fixture = await readDatabase(ref)
+  assert.equal(fixture.views.find(view => view.id === customView)?.table?.columns.find(col => col.id === customKey)?.width, '305px')
+  assert.equal(rows(fixture).get(item.id)?.cells.get(customKey)?.text?.content, '用户自定义值')
 })
 await cp(data('pc'), data('backup'), { recursive: true })
+await cp(data('pc'), data('prior-v3'), { recursive: true })
 await kernel('empty', async () => {
   assert.deepEqual((await request('notebook/lsNotebooks', {})).notebooks, [])
   // A new/unsynced client is indistinguishable from an empty installation.
@@ -189,7 +249,30 @@ await kernel('empty', async () => {
   assert.deepEqual(await snapshot('empty'), {}, 'startup must not create authoritative AVs')
   const first = avWorkspace(plugin)
   assert.deepEqual((await first.load(true)).trees, [])
-  assert.equal((await readSchema(first.dashboardID())).nativeStorage, 3)
+  const clean = await readSchema(first.dashboardID())
+  assert.equal(clean.nativeStorage, 3)
+  assert.equal(clean.sourceProfile, 'clean')
+  assert.equal(clean.presentationRevision, 1)
+  assert.equal(clean.tasks.effective, undefined)
+  assert.equal(clean.defaultViews, undefined)
+  assert.equal(clean.sourcePresentation, undefined)
+  assert.deepEqual(Object.keys(clean.taskFields).sort(), ['composite', 'due', 'duration', 'importance', 'scheduled'])
+  const master = await readDatabase(clean.tasks)
+  assert.equal(master.views.length, 1, 'fresh authority has only one editing view')
+  assert.deepEqual(master.views[0].table.columns.filter(column => !column.hidden).slice(0, 3).map(column => column.id),
+    [next.primary(master).key.id, clean.tasks.status, clean.tasks.explicit], 'source status and membership are visible first')
+  assert.equal(master.keyValues.length, 9, 'primary key, status, explicit membership, durable ID and five manual/reserved fields')
+  for (const name of ['所属任务树', '全局可执行性（TaskTree）', '执行状态（TaskTree）', '阻塞原因（TaskTree）', '紧迫性（TaskTree）']) {
+    assert.ok(!master.keyValues.some(field => field.key.name === name), 'fresh authority should omit ' + name)
+  }
+  for (const id of [clean.calculation.fields.effective, clean.calculation.fields.execution, clean.calculation.fields.blockers,
+    clean.calculation.fields.urgency, clean.calculation.fields.board]) {
+    assert.ok((await readDatabase(clean.calculation)).keyValues.some(field => field.key.id === id))
+  }
+  await dashboardLayout(clean)
+  const installed = await snapshot('empty')
+  await first.load(true)
+  assert.deepEqual(await snapshot('empty'), installed, 'repeated fresh maintenance must be idle')
   await assertStable('empty')
   console.log('Explicit fresh V3 initialization; subsequent passive startup byte- and mtime-stable')
 })
@@ -228,7 +311,8 @@ await kernel('pc', async () => {
   const before = await snapshot('pc')
   await assert.rejects(avWorkspace(plugin).load(), /未找到 TaskTree|显式升级/)
   assert.deepEqual(await snapshot('pc'), before, 'V2 migration requires explicit confirmation')
-  const views = (await readDatabase(schema.tasks)).views
+  const prior = schema
+  const oldSource = await readDatabase(schema.tasks)
   let additions = 0
   inject = url => {
     if (url === '/api/av/addAttributeViewKey' && ++additions === 3) throw Error('interrupted migration')
@@ -248,7 +332,7 @@ await kernel('pc', async () => {
   assert.equal(schema.v3Pending, undefined)
   assert.deepEqual(pending.calculation.fields, schema.calculation.fields)
   assert.equal(pending.calculation.avID, schema.calculation.avID)
-  assert.deepEqual((await readDatabase(schema.tasks)).views, views)
+  await checkSourcePresentation(prior, schema, oldSource, customKey)
   const migrated = await snapshot('pc')
   await store.load(true)
   assert.deepEqual(await snapshot('pc'), migrated, 'repeated migration must be idle')
@@ -286,6 +370,15 @@ await cp(data('pc'), data('cloud'), { recursive: true })
 Date.now = () => realTime() + 2 * hour
 await kernel('phone', async () => {
   await indexed([b, c, dashboard])
+  // This is a second kernel opening copied native files, not an OSS client.
+  const phoneSchema = await readSchema()
+  assert.deepEqual(phoneSchema, schema, 'copied dashboard has identical native schema, revision and field/AV identities')
+  await dashboardLayout(phoneSchema)
+  const editorID = phoneSchema.sourcePresentation.editorID
+  const phoneEditor = (await readDatabase(phoneSchema.tasks)).views.find(view => view.id === editorID)
+  assert.equal(phoneEditor?.table?.columns.find(col => col.id === phoneSchema.tasks.effective)?.hidden, true)
+  assert.equal((await request('attr/getBlockAttrs', { id: phoneSchema.tasks.blockID }))['custom-sy-av-view'], editorID)
+  console.log('Independent kernel opens simulated phone copy with same layout, revision, and editor selection')
   const before = await snapshot('phone')
   const store = avWorkspace(plugin)
   inject = async path => {
@@ -519,4 +612,49 @@ await kernel('pc', async () => {
     sentOperations = undefined
     model.dispose()
   }
+})
+
+await kernel('prior-v3', async () => {
+  await indexed([dashboard, b, c])
+  const legacyStore = priorV3.avWorkspace(plugin)
+  await legacyStore.load(true)
+  // Start with the prior V3 calculation projection populated. The candidate
+  // is still allowed to refresh derived rows; that is not structure migration.
+  await refresh(legacyStore)
+  const prior = await readSchema()
+  assert.equal(prior.nativeStorage, 3)
+  assert.equal(prior.presentationRevision, undefined)
+  const previous = await snapshot('prior-v3')
+  const beforeAV = await readDatabase(prior.tasks)
+  const original = await readDatabase(prior.calculation)
+  const store = avWorkspace(plugin)
+  await refresh(store)
+  const beforeStructure = files => Object.fromEntries(Object.entries(files).filter(([path]) => path !== avPath(prior.calculation)))
+  assert.deepEqual(beforeStructure(await snapshot('prior-v3')), beforeStructure(previous), 'ordinary refresh cannot start presentation maintenance')
+  let interrupted = false
+  inject = (url, opts) => {
+    if (url === '/api/transactions' && JSON.parse(opts.body).transactions.some(tc =>
+      tc.doOperations.some(op => op.action === 'move' && op.id === prior.calculation.blockID))) {
+      interrupted = true
+      throw Error('interrupted presentation')
+    }
+  }
+  await assert.rejects(store.load(true), /interrupted presentation/)
+  inject = undefined
+  assert.equal(interrupted, true)
+  const partial = await readSchema()
+  const passiveStart = await snapshot('prior-v3')
+  await refresh(avWorkspace(plugin))
+  assert.deepEqual(beforeStructure(await snapshot('prior-v3')), beforeStructure(passiveStart), 'ordinary refresh cannot resume presentation')
+  await store.load(true)
+  const after = await readSchema()
+  if (partial.sourcePresentation) assert.equal(after.sourcePresentation.editorID, partial.sourcePresentation.editorID)
+  assert.deepEqual(after.calculation, prior.calculation)
+  assert.deepEqual((await readDatabase(after.calculation)).views, original.views, 'forced maintenance retained prior calculation views')
+  await checkSourcePresentation(prior, after, beforeAV, customKey)
+  const maintained = await snapshot('prior-v3')
+  await store.load(true)
+  assert.deepEqual(await snapshot('prior-v3'), maintained, 'completed presentation maintenance has no repeated writes')
+  await assertStable('prior-v3')
+  console.log('Already-initialized prior V3: interrupted layout, explicit retry, source/view/custom data preserved, stable passive and explicit maintenance')
 })

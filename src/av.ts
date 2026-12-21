@@ -95,7 +95,7 @@ export function appendDatabaseBlock(ref: DatabaseRef, docID: string) {
   })
 }
 
-export async function setupDatabase(ref: DatabaseRef, docID: string, name: string, columns: Column[]) {
+export async function setupDatabase(ref: DatabaseRef, docID: string, name: string, columns: Column[], freshFile = false) {
   const attached = await request<unknown[]>('query/sql', {
     stmt: `SELECT id FROM blocks WHERE id = '${ref.blockID}' AND root_id = '${docID}' AND type = 'av'`,
   })
@@ -111,7 +111,13 @@ export async function setupDatabase(ref: DatabaseRef, docID: string, name: strin
   const defaultColumn = database.keyValues.find(field =>
     field.key.type === 'select' && ['单选', 'Select'].includes(field.key.name) && !field.key.options?.length &&
     !field.values?.length && !columns.some(column => column.id === field.key.id))
-  if (defaultColumn) {
+  // An interrupted setup can return to an authored empty select named
+  // “单选”/“Select”. A matching title is not proof of provenance. Only
+  // discard SiYuan's empty bootstrap key if this call created the file AND
+  // the native AV still has its pristine primary + single-select shape.
+  if (freshFile && !attached?.length && defaultColumn && database.keyValues.length === 2 &&
+    database.keyValues.some(field => field.key.type === 'block' && !field.values?.length) &&
+    database.views.length === 1 && database.views[0].type === 'table') {
     await request('av/removeAttributeViewKey', { avID: ref.avID, keyID: defaultColumn.key.id, removeRelationDest: false })
   }
   let previousKeyID = primary(database).key.id

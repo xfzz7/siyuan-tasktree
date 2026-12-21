@@ -28,6 +28,18 @@ test('V2 cannot smuggle a calculation target into source storage', () => {
   assert.throws(() => parse({ ...schema, nativeStorage: 4 }))
 })
 
+test('clean master identity is explicit, not inferred from an incomplete legacy sync', () => {
+  const schema = v2()
+  delete schema.tasks.effective
+  for (const key of ['execution','board','blockers','urgency']) delete schema.taskFields[key]
+  assert.throws(() => parse(schema))
+  assert.doesNotThrow(() => parse({ ...schema, sourceProfile: 'clean' }))
+  assert.throws(() => parse({ ...schema, sourceProfile: 'unknown' }))
+  assert.throws(() => parse({ ...schema, sourceProfile: 'clean', presentationRevision: 1 }))
+  const { composite, ...missingReservedKey } = schema.taskFields
+  assert.throws(() => parse({ ...schema, taskFields: missingReservedKey, sourceProfile: 'clean' }))
+})
+
 async function migration() {
   const bundle = await build({
     stdin: { contents: "export { migrateV3 } from './src/v3-migration'; export { calcSpecs } from './src/calculation'", resolveDir: process.cwd() },

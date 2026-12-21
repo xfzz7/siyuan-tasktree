@@ -809,7 +809,7 @@ function confirmRemoval() {
       <p v-if="dialogError" role="alert" class="tt-alert">{{ dialogError }}</p>
       <section v-if="mode === 'maintenance'" class="tt-matrix-help">
         <p>先在所有设备停用旧插件，完成同步、核对数据并暂停同步。旧客户端仍可能覆盖任务。请仅在一台设备执行，验证后再逐台同步并升级。</p>
-        <p>此操作会创建或升级数据库，处理已迁移的旧文件。计算库缺失时将创建默认视图，原定制视图需从备份恢复。旧版状态原样保留，请核对组合任务。</p>
+        <p>此操作会创建或升级数据库，处理已迁移的旧文件。计算库缺失时将创建默认视图，原定制视图需从备份恢复。此入口也可为已升级的 V3 整理数据库：依次显示任务树、任务总库、任务计算库、依赖库。旧总库的计算列和历史视图不再更新；请在计算库查看最新结果。旧版状态原样保留，请核对组合任务。</p>
         <p>请在工作台或任务总库编辑任务。计算库仅供查看，其中的修改会被刷新覆盖。</p>
         <label v-if="state.ready && state.error.includes('任务计算库未更新')"><input type="checkbox" v-model="replaceCalculation" />
           计算库已损坏且无法修复，另建计算库并保留旧库。新库使用默认视图。</label>

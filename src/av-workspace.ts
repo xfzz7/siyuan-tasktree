@@ -3,12 +3,14 @@ import { removedMemberships } from './membership'
 import { verifyOperations } from './native-verification'
 import { insertRows, nodeID, primary, readDatabase, relationCell, removeRows, rows, selectCell, textCell, transaction, updateCell } from './av'
 import type { Cell, DatabaseRef, Operation, Row } from './av'
-import { createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, sourceOptions, statusOptions, taskFieldSpecs } from './av-schema'
+import { checkpoint, verifySchema, createSchema, findOrphanedSchema, findSchema, installSchema, kindOptions, migrateTaskFields, readOption, readSchema, saveSchema, sourceOptions, statusOptions, taskFieldSpecs } from './av-schema'
 import type { Schema } from './av-schema'
 import { formatDashboard } from './av-dashboard'
 import { aggregateTasks, parseWorkspace, withSubtasks } from './graph'
 import type { Dependency, Point, TaskDocument, TaskStatus, TaskTree, Workspace } from './graph'
 import { documentValidity, jsonFile, pluginStorage, readDirectory, readTreeDocuments, request } from './siyuan'
+import { maintainPageLayout } from './v3-page-layout'
+import { maintainSourceViews } from './v3-source-views'
 import { migrateV3 } from './v3-migration'
 import { attributeCell, readTaskAttributes } from './task-attributes'
 import type { TaskAttributes } from './task-attributes'
@@ -56,7 +58,8 @@ async function snapshot(schema: Schema) {
     for (const key of [edgeRef.kind, edgeRef.origin]) check('edges', key, 'select')
   }
   const relations = [
-    [databases.tasks, taskRef.explicit, treeRef.avID], [databases.tasks, taskRef.effective, treeRef.avID],
+    [databases.tasks, taskRef.explicit, treeRef.avID],
+    ...(taskRef.effective ? [[databases.tasks, taskRef.effective, treeRef.avID] as const] : []),
     [databases.edges, edgeRef.tree, treeRef.avID], [databases.edges, edgeRef.source, taskRef.avID],
     [databases.edges, edgeRef.target, taskRef.avID],
   ] as const
@@ -455,6 +458,17 @@ export function avWorkspace(plugin: string) {
   type Notebook = { id: string; name: string; closed: boolean; encrypted: boolean }
   const listInstallationNotebooks = () => request<{ notebooks: Notebook[] }>('notebook/lsNotebooks', {})
 
+  // This pass is deliberately outside passive startup, refresh and V3's data
+  // migration fingerprint. Only explicit maintenance may rearrange native UI.
+  async function finishPresentation(initial: Schema, replaced = false): Promise<Schema> {
+    if (initial.presentationRevision === 1 && !replaced) return initial
+    let checked = await verifySchema(initial)
+    checked = await maintainSourceViews(checked)
+    await verifySchema(checked)
+    await maintainPageLayout(checked)
+    return checked.presentationRevision === 1 ? verifySchema(checked) : checkpoint(checked, { ...checked, presentationRevision: 1 })
+  }
+
   async function initialize(maintenance: boolean | 'replace-calculation') {
     const { notebooks } = await listInstallationNotebooks()
     if (!Array.isArray(notebooks) || notebooks.some(book => typeof book.closed !== 'boolean' || typeof book.encrypted !== 'boolean' || book.closed || book.encrypted)) {
@@ -464,7 +478,7 @@ export function avWorkspace(plugin: string) {
     if (maintenance === 'replace-calculation') {
       if (found?.nativeStorage !== 3 || found.v3Pending || found.recovering) throw new Error('请先完成 V3 升级。')
       await snapshot(found)
-      schema = await migrateV3(found, true)
+      schema = await finishPresentation(await migrateV3(found, true), true)
       return
     }
     if (!maintenance) {
@@ -494,7 +508,7 @@ export function avWorkspace(plugin: string) {
     }
     if (schema.nativeStorage === 3) {
       if (schema.v3Pending !== true) await snapshot(schema)
-      schema = await migrateV3(schema)
+      schema = await finishPresentation(await migrateV3(schema))
       return
     }
     if (schema.ready) {
@@ -503,7 +517,7 @@ export function avWorkspace(plugin: string) {
       await prepareDashboard()
       await migrateLegacyFiles()
       if (schema.nativeStorage !== 2) throw new Error('历史文件尚未完成迁移，请核对后重试。')
-      schema = await migrateV3(schema)
+      schema = await finishPresentation(await migrateV3(schema))
       return
     }
     const files = await readDirectory('/data/storage/av')
@@ -514,7 +528,7 @@ export function avWorkspace(plugin: string) {
       attached[ref.blockID] !== filenames.has(`${ref.avID}.json`))) {
       throw new Error('数据库初始化状态不完整或暂时不可读；已停止写入，请检查思源同步后重试。')
     }
-    await installSchema(schema)
+    await installSchema(schema, filenames)
     await prepareDashboard()
     await ensureEdgeDocumentFields(await snapshot(schema))
     const legacy = parseWorkspace(await legacyFile.load())
@@ -563,7 +577,7 @@ export function avWorkspace(plugin: string) {
     schema = await migrateTaskFields(schema)
     await prepareDashboard()
     if (schema.nativeStorage !== 2) throw new Error('历史文件尚未完成迁移，请核对后重试。')
-    schema = await migrateV3(schema)
+    schema = await finishPresentation(await migrateV3(schema))
   }
 
   async function prepareDashboard() {
